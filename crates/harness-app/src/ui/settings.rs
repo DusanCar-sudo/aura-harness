@@ -68,10 +68,17 @@ enum SettingsTab {
     Appearance,
     Agent,
     Plugins,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [Self::Model, Self::Agent, Self::Plugins, Self::Appearance];
+    const ALL: [SettingsTab; 5] = [
+        Self::Model,
+        Self::Agent,
+        Self::Plugins,
+        Self::Appearance,
+        Self::About,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -79,6 +86,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance & Voice",
             Self::Agent => "Agent Setup",
             Self::Plugins => "Plugins & MCP",
+            Self::About => "Help & About",
         }
     }
 }
@@ -116,16 +124,25 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Workspace Settings")
+                                            .color(theme::text())
+                                            .strong()
+                                            .size(20.0),
+                                    );
+                                    crate::ui::pill_badge(
+                                        ui,
+                                        concat!("v", env!("CARGO_PKG_VERSION")),
+                                        theme::accent(),
+                                    );
+                                });
+                                let active_name = models::display_name(&state.config.model_id);
                                 ui.label(
-                                    RichText::new("Workspace Settings")
-                                        .color(theme::text())
-                                        .strong()
-                                        .size(20.0),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Providers, autonomous agent loop, subagent routing, MCP plugins, and appearance.",
-                                    )
+                                    RichText::new(format!(
+                                        "Active model: {active_name} ({}) · Providers, agent loop, MCP plugins, and builders.",
+                                        state.config.model_id,
+                                    ))
                                     .color(theme::dim())
                                     .size(12.0),
                                 );
@@ -655,6 +672,87 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     {
                         action = Some(SettingsAction::Reconnect);
                     }
+                });
+            }
+            if tab == SettingsTab::About {
+                let model_name = models::display_name(&state.config.model_id);
+                let effort_str = effort_label(state.config.reasoning_effort);
+                let about_card = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+                    egui::Frame::none()
+                        .fill(theme::card())
+                        .stroke(egui::Stroke::new(1.0, theme::border_subtle()))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(title).color(theme::text()).strong().size(14.0));
+                            ui.add_space(6.0);
+                            body(ui);
+                        });
+                    ui.add_space(10.0);
+                };
+
+                about_card(ui, "Version & Active Model", &mut |ui| {
+                    ui.label(
+                        RichText::new(format!("Aura Harness: v{}", env!("CARGO_PKG_VERSION")))
+                            .color(theme::ok())
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!("Active Model: {model_name}  [{}]", state.config.model_id))
+                            .color(theme::text()),
+                    );
+                    ui.label(
+                        RichText::new(format!("Provider: {provider_name}  ·  Effort: {effort_str}  ·  Tools: {}", state.tool_count))
+                            .color(theme::dim()),
+                    );
+                });
+
+                about_card(ui, "Help & Shortcuts", &mut |ui| {
+                    for (key, desc) in [
+                        ("Enter / Shift+Enter", "Send prompt / Insert newline"),
+                        ("Ctrl+B", "Toggle right Inspector (Files, Preview, Plugins, Agents)"),
+                        ("Ctrl+K", "Open Command Palette"),
+                        ("Ctrl+,", "Open / close Workspace Settings"),
+                        ("Right-click", "Cut / Copy / Paste / Select all in inputs; Copy message in chat"),
+                        ("MCP Patchbay", "auto = standby until work demands it; always = boot at startup"),
+                    ] {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(key).color(theme::accent()).monospace().size(12.0));
+                            ui.label(RichText::new(format!("— {desc}")).color(theme::text_secondary()).size(12.0));
+                        });
+                    }
+                });
+
+                about_card(ui, "Builders — LeanPro IQ & Aura", &mut |ui| {
+                    ui.label(
+                        RichText::new("Built by Dušan Milosavljević · LeanPro IQ · Aura")
+                            .color(theme::text())
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Rugged local-first AI engineering suite: full-access agent harness, CLI, Chrome computer-use bridge, APIS terminal workspace, and Observer supervision.")
+                            .color(theme::text_secondary())
+                            .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    for (comp, ver) in [
+                        ("Aura Harness", concat!("v", env!("CARGO_PKG_VERSION"))),
+                        ("Aura Code", "v0.22.0"),
+                        ("Aura Chrome", "v1.1.0"),
+                        ("AURA APIS", "v0.3.0"),
+                        ("Observer", "v0.2.0"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{comp:<16}")).color(theme::dim()).monospace().size(12.0));
+                            ui.label(RichText::new(ver).color(theme::ok()).monospace().size(12.0));
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to("GitHub (DusanCar-sudo)", "https://github.com/DusanCar-sudo");
+                        ui.label(RichText::new("·").color(theme::dim()));
+                        ui.hyperlink_to("Observer Site", "https://dusancar-sudo.github.io/observer-site/");
+                    });
                 });
             }
             if matches!(tab, SettingsTab::Model | SettingsTab::Agent | SettingsTab::Appearance) {
