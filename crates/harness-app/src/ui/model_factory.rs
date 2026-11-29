@@ -6,10 +6,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{RichText, Ui};
 use harness_core::config::{load_api_key_named, CustomProvider};
+use harness_core::keypool::{self, PoolSummary, SlotStatusKind};
 use harness_core::models::{self, ModelInfo, ProviderGroup, ProviderPlan, ProviderSpec};
 
 use crate::theme;
 use crate::ui::row_button;
+
+#[derive(Debug, Clone)]
+pub struct KeySlotDraft {
+    pub label: String,
+    pub new_key: String,
+    pub clear_saved: bool,
+    pub has_saved: bool,
+    pub masked_saved: String,
+    pub enabled: bool,
+    pub status: SlotStatusKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeySlotEdit {
+    pub label: String,
+    pub replacement_key: Option<String>,
+    pub clear: bool,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum ModelFactoryAction {
@@ -27,6 +47,21 @@ pub enum ModelFactoryAction {
         api_key_env: String,
         base_url_env: String,
     },
+    SaveKeyPool {
+        provider_id: String,
+        api_key_env: String,
+        base_url: String,
+        base_url_env: String,
+        slots: Vec<KeySlotEdit>,
+    },
+    RotateKeyPool {
+        provider_id: String,
+        api_key_env: String,
+    },
+    ClearKeyCooldowns {
+        provider_id: String,
+        api_key_env: String,
+    },
     SaveCustomProvider {
         provider: CustomProvider,
         api_key: String,
@@ -39,6 +74,7 @@ pub enum GroupFilter {
     #[default]
     All,
     Ready,
+    Free,
     CodingPlan,
     Direct,
     Cloud,
@@ -47,9 +83,10 @@ pub enum GroupFilter {
 }
 
 impl GroupFilter {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::All,
         Self::Ready,
+        Self::Free,
         Self::CodingPlan,
         Self::Direct,
         Self::Cloud,
@@ -61,6 +98,7 @@ impl GroupFilter {
         match self {
             Self::All => "All",
             Self::Ready => "Ready",
+            Self::Free => "Free Tiers",
             Self::CodingPlan => "Coding Plans",
             Self::Direct => "Direct",
             Self::Cloud => "Cloud",
@@ -142,6 +180,11 @@ pub struct ModelFactoryState {
     pub setup_api_key: String,
     pub setup_base_url: String,
     pub setup_prefix: String,
+    /// Multi-account key pool drafts for the active setup env var.
+    pub pool_env: String,
+    pub pool_slots: Vec<KeySlotDraft>,
+    pub pool_summaries: BTreeMap<String, PoolSummary>,
+    pub custom_show_pool: bool,
     /// Creating or editing a custom OpenAI-compatible provider.
     pub adding_custom: bool,
     pub custom_draft: CustomDraft,
@@ -165,6 +208,10 @@ impl Default for ModelFactoryState {
             setup_api_key: String::new(),
             setup_base_url: String::new(),
             setup_prefix: String::new(),
+            pool_env: String::new(),
+            pool_slots: Vec::new(),
+            pool_summaries: BTreeMap::new(),
+            custom_show_pool: false,
             adding_custom: false,
             custom_draft: CustomDraft::fresh(),
         };
@@ -178,6 +225,7 @@ impl ModelFactoryState {
     pub fn open_for(&mut self, model_id: &str, custom: &[CustomProvider]) {
         self.open = true;
         self.adding_custom = false;
+        self.refresh_all_pool_summaries(custom);
         let owner = custom
             .iter()
             .find(|c| {
@@ -195,6 +243,74 @@ impl ModelFactoryState {
         self.sync_setup_fields(&owner, custom);
     }
 
+    pub fn open_free_pools(&mut self, custom: &[CustomProvider]) {
+        self.open = true;
+        self.adding_custom = false;
+        self.group_filter = GroupFilter::Free;
+        self.cap_filter = CapFilter::All;
+        self.refresh_all_pool_summaries(custom);
+        self.selected_provider = "kilocode".to_string();
+        self.sync_setup_fields("kilocode", custom);
+        self.show_setup = true;
+    }
+
+    pub fn refresh_all_pool_summaries(&mut self, custom: &[CustomProvider]) {
+        self.pool_summaries.clear();
+        for p in models::PROVIDERS {
+            for env_name in p.env_keys {
+                if !self.pool_summaries.contains_key(*env_name) {
+                    self.pool_summaries
+                        .insert((*env_name).to_string(), keypool::pool_summary_for_env(env_name));
+                }
+            }
+            for plan in models::plans_for(p.id) {
+                if !plan.api_key_env.is_empty()
+                    && !self.pool_summaries.contains_key(plan.api_key_env)
+                {
+                    self.pool_summaries.insert(
+                        plan.api_key_env.to_string(),
+                        keypool::pool_summary_for_env(plan.api_key_env),
+                    );
+                }
+            }
+        }
+        for c in custom {
+            let env_name = c.api_key_env.trim();
+            if !env_name.is_empty() && !self.pool_summaries.contains_key(env_name) {
+                self.pool_summaries
+                    .insert(env_name.to_string(), keypool::pool_summary_for_env(env_name));
+            }
+        }
+        if !self.pool_env.is_empty() {
+            let env = self.pool_env.clone();
+            self.load_pool_for_env(&env);
+        }
+    }
+
+    pub fn load_pool_for_env(&mut self, env_name: &str) {
+        let env_name = env_name.trim();
+        self.pool_env = env_name.to_string();
+        self.pool_slots.clear();
+        if env_name.is_empty() {
+            return;
+        }
+        let summary = keypool::pool_summary_for_env(env_name);
+        self.pool_slots = summary
+            .slots
+            .iter()
+            .map(|s| KeySlotDraft {
+                label: s.label.clone(),
+                new_key: String::new(),
+                clear_saved: false,
+                has_saved: s.has_key,
+                masked_saved: s.masked_key.clone(),
+                enabled: s.enabled,
+                status: s.status.clone(),
+            })
+            .collect();
+        self.pool_summaries.insert(env_name.to_string(), summary);
+    }
+
     pub fn sync_setup_fields(&mut self, provider_id: &str, custom: &[CustomProvider]) {
         self.setup_api_key.clear();
         if let Some(c) = custom.iter().find(|c| c.id == provider_id) {
@@ -202,10 +318,13 @@ impl ModelFactoryState {
             self.setup_base_url = c.base_url.clone();
             self.setup_prefix = c.prefix.clone();
             self.show_setup = false;
+            self.custom_show_pool = false;
+            self.load_pool_for_env(c.api_key_env.trim());
             return;
         }
         let plans = models::plans_for(provider_id);
         let active_plan = plans.first().copied();
+        let key_env: String;
         if let Some(plan) = active_plan {
             self.setup_plan_id = plan.id.to_string();
             let saved_url = if plan.base_url_env.is_empty() {
@@ -217,15 +336,18 @@ impl ModelFactoryState {
                 .filter(|u| u.starts_with("http"))
                 .unwrap_or_else(|| plan.base_url.to_string());
             self.setup_prefix = plan.prefix.to_string();
+            key_env = plan.api_key_env.to_string();
         } else {
             self.setup_plan_id.clear();
-            self.setup_base_url = models::provider(provider_id)
-                .map(models::base_url_for)
-                .unwrap_or_default();
-            self.setup_prefix = models::provider(provider_id)
-                .map(|p| p.prefix.to_string())
-                .unwrap_or_default();
+            let spec_opt = models::provider(provider_id);
+            self.setup_base_url = spec_opt.map(models::base_url_for).unwrap_or_default();
+            self.setup_prefix = spec_opt.map(|p| p.prefix.to_string()).unwrap_or_default();
+            key_env = spec_opt
+                .and_then(|s| s.env_keys.first().copied())
+                .unwrap_or("")
+                .to_string();
         }
+        self.load_pool_for_env(&key_env);
         if let Some(spec) = models::provider(provider_id) {
             self.show_setup = !spec.local && !models::is_configured(spec);
         }
@@ -360,13 +482,18 @@ pub fn show(
     ui.add_space(4.0);
 
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         for g in GroupFilter::ALL {
             if g == GroupFilter::Custom && custom.is_empty() {
                 continue;
             }
-            ui.selectable_value(&mut state.group_filter, g, g.label());
+            let active = state.group_filter == g;
+            if crate::ui::clickable_pill(ui, g.label(), theme::text_secondary(), active).clicked() {
+                state.group_filter = g;
+            }
         }
     });
+    ui.add_space(4.0);
     ui.separator();
 
     ui.columns(2, |columns| {
@@ -385,7 +512,7 @@ pub fn show(
 
         egui::ScrollArea::vertical()
             .id_salt("model-factory-providers")
-            .max_height(410.0)
+            .max_height(520.0)
             .auto_shrink([false, false])
             .show(left, |ui| {
                 let mut select_builtin: Option<&ProviderSpec> = None;
@@ -455,10 +582,10 @@ pub fn show(
                 }
 
                 let groups = match state.group_filter {
-                    GroupFilter::All | GroupFilter::Ready => vec![
-                        ProviderGroup::CodingPlan,
-                        ProviderGroup::Direct,
+                    GroupFilter::All | GroupFilter::Ready | GroupFilter::Free => vec![
                         ProviderGroup::Cloud,
+                        ProviderGroup::Direct,
+                        ProviderGroup::CodingPlan,
                         ProviderGroup::Local,
                     ],
                     GroupFilter::CodingPlan => vec![ProviderGroup::CodingPlan],
@@ -473,10 +600,13 @@ pub fn show(
                         .iter()
                         .copied()
                         .filter(|p| p.group == grp)
-                        .filter(|p| {
-                            state.group_filter != GroupFilter::Ready
-                                || (!p.local && models::is_configured(p))
-                                || (p.local && state.live.contains_key(p.id))
+                        .filter(|p| match state.group_filter {
+                            GroupFilter::Ready => {
+                                (!p.local && models::is_configured(p))
+                                    || (p.local && state.live.contains_key(p.id))
+                            }
+                            GroupFilter::Free => provider_offers_free(state, p),
+                            _ => true,
                         })
                         .collect();
                     if members.is_empty() {
@@ -497,7 +627,11 @@ pub fn show(
                     state.model_query.clear();
                     state.manual.clear();
                     state.sync_setup_fields(spec.id, custom);
-                    if spec.live && (spec.local || models::is_configured(spec)) {
+                    if spec.live
+                        && (spec.local
+                            || matches!(spec.id, "openrouter" | "kilocode")
+                            || models::is_configured(spec))
+                    {
                         action = Some(ModelFactoryAction::Refresh(spec.id.to_string()));
                     }
                 }
@@ -522,9 +656,11 @@ pub fn show(
 
         right.horizontal(|ui| {
             ui.label(RichText::new(spec.name).color(theme::text()).strong().size(15.0));
+            let key_label = pool_badge_for_spec(state, spec);
+            let configured = !spec.local && models::is_configured(spec);
             ui.label(
-                RichText::new(models::key_status(spec))
-                    .color(if models::is_configured(spec) {
+                RichText::new(key_label)
+                    .color(if spec.local || configured {
                         theme::ok()
                     } else {
                         theme::warn()
@@ -535,7 +671,12 @@ pub fn show(
                 ui.label(RichText::new("live").color(theme::ok()).small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut state.show_setup, "Key & Plan setup");
+                let pool_btn = if !spec.local && !spec.env_keys.is_empty() {
+                    "Key Pool (4x) & Plan"
+                } else {
+                    "Key & Plan setup"
+                };
+                ui.toggle_value(&mut state.show_setup, pool_btn);
                 if spec.live {
                     if state.fetching.contains(spec.id) {
                         ui.spinner();
@@ -551,6 +692,44 @@ pub fn show(
             });
         });
         right.label(RichText::new(spec.desc).color(theme::dim()).small());
+        if !spec.local && !state.show_setup && !state.pool_env.is_empty() {
+            if let Some(sum) = state.pool_summaries.get(&state.pool_env).cloned() {
+                right.horizontal_wrapped(|ui| {
+                    let msg = match sum.active_label.as_deref() {
+                        Some(lbl) if sum.total_configured > 1 => format!(
+                            "Active account: {lbl} · {}/{} ready ({}x auto-failover)",
+                            sum.healthy_count, sum.total_configured, sum.total_configured
+                        ),
+                        Some(lbl) => format!(
+                            "Active account: {lbl} · 1/4 slots filled (add up to 4 for 4x daily quota)"
+                        ),
+                        None => "No account keys configured yet — click Key Pool (4x) to add up to 4 accounts".into(),
+                    };
+                    let col = if sum.healthy_count > 1 {
+                        theme::ok()
+                    } else if sum.healthy_count == 1 {
+                        theme::dim()
+                    } else {
+                        theme::warn()
+                    };
+                    ui.small(RichText::new(msg).color(col));
+                    if sum.total_configured > 1 && ui.small_button("↻ Next key").clicked() {
+                        action = Some(ModelFactoryAction::RotateKeyPool {
+                            provider_id: spec.id.to_string(),
+                            api_key_env: state.pool_env.clone(),
+                        });
+                    }
+                    if sum.healthy_count < sum.total_configured
+                        && ui.small_button("Reset limits").clicked()
+                    {
+                        action = Some(ModelFactoryAction::ClearKeyCooldowns {
+                            provider_id: spec.id.to_string(),
+                            api_key_env: state.pool_env.clone(),
+                        });
+                    }
+                });
+            }
+        }
 
         if let Some(err) = state.errors.get(spec.id) {
             if !state.fetching.contains(spec.id) {
@@ -560,7 +739,13 @@ pub fn show(
 
         // Inline Coding Plan vs PAYG API Plan configuration panel
         if state.show_setup {
-            render_builtin_plan_setup(right, state, spec, &mut action);
+            egui::ScrollArea::vertical()
+                .id_salt("model-factory-setup-scroll")
+                .max_height(345.0)
+                .auto_shrink([false, true])
+                .show(right, |ui| {
+                    render_builtin_plan_setup(ui, state, spec, &mut action);
+                });
         }
 
         right.add_space(4.0);
@@ -573,10 +758,16 @@ pub fn show(
         });
         let live_on = state.live.contains_key(spec.id);
         right.horizontal(|ui| {
-            ui.selectable_value(&mut state.cap_filter, CapFilter::All, "All");
-            ui.selectable_value(&mut state.cap_filter, CapFilter::Free, "Free");
-            ui.selectable_value(&mut state.cap_filter, CapFilter::Vision, "Vision");
-            ui.add_space(8.0);
+            crate::ui::segmented_tabs(
+                ui,
+                &mut state.cap_filter,
+                &[
+                    (CapFilter::All, "All"),
+                    (CapFilter::Free, "Free"),
+                    (CapFilter::Vision, "Vision"),
+                ],
+            );
+            ui.add_space(6.0);
             let count = if live_on {
                 format!("{} shown · {} live", hits.len(), all.len())
             } else {
@@ -585,7 +776,7 @@ pub fn show(
             ui.label(RichText::new(count).color(theme::dim()).small());
         });
 
-        let list_height = if state.show_setup { 170.0 } else { 315.0 };
+        let list_height = if state.show_setup { 145.0 } else { 420.0 };
         egui::ScrollArea::vertical()
             .id_salt("model-factory-models")
             .max_height(list_height)
@@ -690,20 +881,81 @@ pub fn show(
     action
 }
 
+fn provider_offers_free(state: &ModelFactoryState, spec: &ProviderSpec) -> bool {
+    if spec.local {
+        return true;
+    }
+    if matches!(
+        spec.id,
+        "kilocode"
+            | "openrouter"
+            | "opencode"
+            | "groq"
+            | "cerebras"
+            | "nvidia"
+            | "sambanova"
+            | "google"
+            | "huggingface"
+            | "mistral"
+    ) {
+        return true;
+    }
+    state
+        .live
+        .get(spec.id)
+        .is_some_and(|list| list.iter().any(|m| m.free))
+        || models::models_for(spec.id).iter().any(|m| m.free)
+}
+
+fn pool_badge_for_spec(state: &ModelFactoryState, spec: &ProviderSpec) -> String {
+    if spec.local {
+        return "local server".to_string();
+    }
+    if spec.env_keys.is_empty() {
+        return "no key needed".to_string();
+    }
+    for env_name in spec.env_keys {
+        if let Some(sum) = state.pool_summaries.get(*env_name) {
+            if sum.total_configured > 0 {
+                return if sum.total_configured > 1 {
+                    if sum.healthy_count == sum.total_configured {
+                        format!(
+                            "{}/{} keys · {}x",
+                            sum.healthy_count, sum.total_configured, sum.total_configured
+                        )
+                    } else {
+                        format!("{}/{} ready", sum.healthy_count, sum.total_configured)
+                    }
+                } else if sum.healthy_count == 1 {
+                    "1 key ready".to_string()
+                } else {
+                    "0/1 (limit hit)".to_string()
+                };
+            }
+        }
+    }
+    models::key_status(spec).to_string()
+}
+
 fn render_provider_row(
     ui: &mut Ui,
     state: &ModelFactoryState,
     spec: &ProviderSpec,
 ) -> egui::Response {
     let selected = !state.adding_custom && state.selected_provider == spec.id;
+    let pool_badge = pool_badge_for_spec(state, spec);
     let right = if state.fetching.contains(spec.id) {
         "fetching…".to_string()
     } else if let Some(list) = state.live.get(spec.id) {
-        format!("{} live", list.len())
+        if pool_badge.contains("x") || pool_badge.contains('/') {
+            format!("{pool_badge} · {} live", list.len())
+        } else {
+            format!("{} live", list.len())
+        }
     } else if state.errors.contains_key(spec.id) && !spec.local {
         "error".to_string()
     } else {
-        models::key_status(spec).to_string()
+        pool_badge
     };
     let row = row_button(
         ui,
@@ -714,6 +966,189 @@ fn render_provider_row(
     );
     let hover = format!("{} — {}", spec.name, spec.desc);
     row.on_hover_text(hover)
+}
+
+fn format_cooldown_remaining(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h{m:02}m")
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn collect_slot_edits(slots: &[KeySlotDraft]) -> Vec<KeySlotEdit> {
+    slots
+        .iter()
+        .map(|s| KeySlotEdit {
+            label: s.label.clone(),
+            replacement_key: if s.new_key.trim().is_empty() {
+                None
+            } else {
+                Some(s.new_key.trim().to_string())
+            },
+            clear: s.clear_saved && s.new_key.trim().is_empty(),
+            enabled: s.enabled,
+        })
+        .collect()
+}
+
+fn render_key_pool_section(
+    ui: &mut Ui,
+    state: &mut ModelFactoryState,
+    provider_id: &str,
+    key_env: &str,
+    plans: &[ProviderPlan],
+    action: &mut Option<ModelFactoryAction>,
+) {
+    if state.pool_env != key_env {
+        state.load_pool_for_env(key_env);
+    }
+    let summary = state.pool_summaries.get(key_env).cloned();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Account Key Pool ({key_env})"))
+                .color(theme::text())
+                .strong()
+                .small(),
+        );
+        if let Some(ref s) = summary {
+            let badge = if s.total_configured > 1 {
+                format!("{}/{} healthy · {}x quota", s.healthy_count, s.total_configured, s.total_configured)
+            } else if s.total_configured == 1 {
+                "1 configured · add up to 4".to_string()
+            } else {
+                "0 configured".to_string()
+            };
+            ui.label(
+                RichText::new(badge)
+                    .color(if s.healthy_count > 1 {
+                        theme::ok()
+                    } else if s.healthy_count == 1 {
+                        theme::accent()
+                    } else {
+                        theme::dim()
+                    })
+                    .small(),
+            );
+            if s.total_configured > 1 && ui.small_button("↻ Rotate").clicked() {
+                *action = Some(ModelFactoryAction::RotateKeyPool {
+                    provider_id: provider_id.to_string(),
+                    api_key_env: key_env.to_string(),
+                });
+            }
+            if s.healthy_count < s.total_configured && ui.small_button("Reset limits").clicked() {
+                *action = Some(ModelFactoryAction::ClearKeyCooldowns {
+                    provider_id: provider_id.to_string(),
+                    api_key_env: key_env.to_string(),
+                });
+            }
+        }
+        if ui.small_button("+ Add account").clicked() {
+            let idx = state.pool_slots.len();
+            state.pool_slots.push(KeySlotDraft {
+                label: format!("Account #{}", idx + 1),
+                new_key: String::new(),
+                clear_saved: false,
+                has_saved: false,
+                masked_saved: String::new(),
+                enabled: true,
+                status: SlotStatusKind::Empty,
+            });
+        }
+    });
+    ui.small(
+        RichText::new("Auto-switches to the next healthy account on 429 daily limits / 402 credits / key errors. Paste one per account or comma-separated keys.")
+            .color(theme::dim()),
+    );
+    ui.add_space(3.0);
+
+    let first_before = state
+        .pool_slots
+        .first()
+        .map(|s| s.new_key.clone())
+        .unwrap_or_default();
+
+    for slot in &mut state.pool_slots {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut slot.enabled, "");
+            crate::ui::text_edit(
+                ui,
+                &mut slot.label,
+                crate::ui::TextEditSpec::singleline()
+                    .hint("account email/label")
+                    .width(138.0),
+            );
+            let hint = if slot.clear_saved && slot.new_key.is_empty() {
+                "clearing on Save — paste new key".to_string()
+            } else if slot.has_saved && !slot.masked_saved.is_empty() {
+                format!("saved ({}) — paste to replace", slot.masked_saved)
+            } else {
+                format!("paste key for {}", slot.label)
+            };
+            crate::ui::text_edit(
+                ui,
+                &mut slot.new_key,
+                crate::ui::TextEditSpec::singleline()
+                    .password(true)
+                    .hint(&hint)
+                    .width(172.0),
+            );
+            if !slot.new_key.is_empty() {
+                slot.clear_saved = false;
+            }
+            let (st_text, st_col) = if slot.clear_saved {
+                ("clearing", theme::warn())
+            } else if !slot.new_key.trim().is_empty() {
+                ("pending save", theme::accent())
+            } else {
+                match &slot.status {
+                    SlotStatusKind::Active => ("● active", theme::ok()),
+                    SlotStatusKind::Standby => ("○ standby", theme::text_secondary()),
+                    SlotStatusKind::Cooldown { remaining_secs, daily, .. } => {
+                        let kind = if *daily { "daily" } else { "limit" };
+                        return_badge_pair(ui, &format!("⏳ {} {}", format_cooldown_remaining(*remaining_secs), kind), theme::warn());
+                        ("", theme::warn())
+                    }
+                    SlotStatusKind::Disabled => ("disabled", theme::dim()),
+                    SlotStatusKind::Empty => ("empty", theme::faint()),
+                }
+            };
+            if !st_text.is_empty() {
+                ui.label(RichText::new(st_text).color(st_col).small());
+            }
+            if ((slot.has_saved && !slot.clear_saved) || !slot.new_key.is_empty())
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("Clear this slot's API key on Save")
+                    .clicked()
+            {
+                slot.new_key.clear();
+                if slot.has_saved {
+                    slot.clear_saved = true;
+                }
+            }
+        });
+    }
+
+    if let Some(first_after) = state.pool_slots.first().map(|s| s.new_key.as_str()) {
+        if first_after != first_before {
+            if let Some(inferred_id) = models::infer_plan_for_key(provider_id, first_after) {
+                if let Some(p) = plans.iter().find(|p| p.id == inferred_id) {
+                    state.setup_plan_id = p.id.to_string();
+                    state.setup_base_url = p.base_url.to_string();
+                    state.setup_prefix = p.prefix.to_string();
+                }
+            }
+        }
+    }
+}
+
+fn return_badge_pair(ui: &mut Ui, text: &str, col: egui::Color32) {
+    ui.label(RichText::new(text).color(col).small());
 }
 
 fn render_builtin_plan_setup(
@@ -750,6 +1185,9 @@ fn render_builtin_plan_setup(
                                 .filter(|u| u.starts_with("http"))
                                 .unwrap_or_else(|| p.base_url.to_string());
                             state.setup_prefix = p.prefix.to_string();
+                            if !p.api_key_env.is_empty() {
+                                state.load_pool_for_env(p.api_key_env);
+                            }
                             active_plan = Some(*p);
                         }
                     }
@@ -769,33 +1207,8 @@ fn render_builtin_plan_setup(
                 .unwrap_or("");
 
             if !spec.local && !key_env.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Key ({key_env})")).small());
-                    let key_hint = if load_api_key_named(key_env).is_some() {
-                        "saved in ~/.aura/keys.json — paste new key to replace"
-                    } else {
-                        "paste API key (saved to ~/.aura/keys.json 0600)"
-                    };
-                    let resp = crate::ui::text_edit(
-                        ui,
-                        &mut state.setup_api_key,
-                        crate::ui::TextEditSpec::singleline()
-                            .password(true)
-                            .hint(key_hint)
-                            .width(260.0),
-                    );
-                    if resp.changed() {
-                        if let Some(inferred_id) =
-                            models::infer_plan_for_key(spec.id, &state.setup_api_key)
-                        {
-                            if let Some(p) = plans.iter().find(|p| p.id == inferred_id) {
-                                state.setup_plan_id = p.id.to_string();
-                                state.setup_base_url = p.base_url.to_string();
-                                state.setup_prefix = p.prefix.to_string();
-                            }
-                        }
-                    }
-                });
+                render_key_pool_section(ui, state, spec.id, key_env, &plans, action);
+                ui.add_space(4.0);
             }
 
             ui.horizontal(|ui| {
@@ -815,14 +1228,29 @@ fn render_builtin_plan_setup(
             });
 
             ui.horizontal(|ui| {
-                if ui.button("Save Plan & Fetch Live").clicked() {
-                    *action = Some(ModelFactoryAction::SaveProviderPlan {
-                        provider_id: spec.id.to_string(),
-                        api_key: state.setup_api_key.trim().to_string(),
-                        base_url: state.setup_base_url.trim().to_string(),
-                        api_key_env: key_env.to_string(),
-                        base_url_env: base_env.to_string(),
-                    });
+                let save_lbl = if !spec.local && !key_env.is_empty() {
+                    "Save Key Pool & Plan + Fetch Live"
+                } else {
+                    "Save Plan & Fetch Live"
+                };
+                if ui.button(save_lbl).clicked() {
+                    if !spec.local && !key_env.is_empty() {
+                        *action = Some(ModelFactoryAction::SaveKeyPool {
+                            provider_id: spec.id.to_string(),
+                            api_key_env: key_env.to_string(),
+                            base_url: state.setup_base_url.trim().to_string(),
+                            base_url_env: base_env.to_string(),
+                            slots: collect_slot_edits(&state.pool_slots),
+                        });
+                    } else {
+                        *action = Some(ModelFactoryAction::SaveProviderPlan {
+                            provider_id: spec.id.to_string(),
+                            api_key: String::new(),
+                            base_url: state.setup_base_url.trim().to_string(),
+                            api_key_env: String::new(),
+                            base_url_env: base_env.to_string(),
+                        });
+                    }
                 }
                 if spec.local {
                     ui.small(RichText::new("No API key required for local server.").color(theme::dim()));
@@ -1022,6 +1450,9 @@ fn render_custom_provider_right(
             if ui.small_button("Delete").clicked() {
                 *action = Some(ModelFactoryAction::DeleteCustomProvider(custom.id.clone()));
             }
+            if !custom.api_key_env.trim().is_empty() {
+                ui.toggle_value(&mut state.custom_show_pool, "Key Pool (4x)");
+            }
             if state.fetching.contains(&custom.id) {
                 ui.spinner();
             } else if ui.button("Fetch live").clicked() {
@@ -1033,6 +1464,25 @@ fn render_custom_provider_right(
         RichText::new(format!("{} · env: {}", custom.base_url, custom.api_key_env))
             .color(theme::dim()),
     );
+    if state.custom_show_pool && !custom.api_key_env.trim().is_empty() {
+        let env_name = custom.api_key_env.trim().to_string();
+        egui::Frame::none()
+            .fill(theme::card())
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                render_key_pool_section(ui, state, &custom.id, &env_name, &[], action);
+                if ui.button("Save Key Pool & Fetch Live").clicked() {
+                    *action = Some(ModelFactoryAction::SaveKeyPool {
+                        provider_id: custom.id.clone(),
+                        api_key_env: env_name.clone(),
+                        base_url: custom.base_url.clone(),
+                        base_url_env: String::new(),
+                        slots: collect_slot_edits(&state.pool_slots),
+                    });
+                }
+            });
+    }
     if let Some(err) = state.errors.get(&custom.id) {
         ui.small(RichText::new(err).color(theme::warn()));
     }
@@ -1121,4 +1571,30 @@ fn slug_id(raw: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_pools_view_targets_kilocode_with_four_account_slots() {
+        let mut st = ModelFactoryState::default();
+        st.open_free_pools(&[]);
+        assert!(st.open);
+        assert!(st.show_setup);
+        assert_eq!(st.group_filter, GroupFilter::Free);
+        assert_eq!(st.selected_provider, "kilocode");
+        assert_eq!(st.pool_env, "KILOCODE_API_KEY");
+        assert_eq!(st.pool_slots.len(), 4);
+        assert_eq!(st.pool_slots[0].label, "milodule3@gmail.com");
+        assert_eq!(st.pool_slots[1].label, "leanproiq@gmail.com");
+        assert_eq!(st.pool_slots[2].label, "miryana963@gmail.com");
+        assert_eq!(st.pool_slots[3].label, "dukezr78@gmail.com");
+
+        st.pool_slots[1].new_key = "kilo-second-key".into();
+        let edits = collect_slot_edits(&st.pool_slots);
+        assert_eq!(edits[1].replacement_key.as_deref(), Some("kilo-second-key"));
+        assert!(!edits[1].clear);
+    }
 }

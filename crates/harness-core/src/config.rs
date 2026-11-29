@@ -293,6 +293,17 @@ impl From<EffortChoice> for ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpStartup {
+    /// Boot at startup only if it is a lightweight core server (e.g. memory);
+    /// otherwise keep in standby and boot automatically when work demands it.
+    #[default]
+    Auto,
+    /// Always connect at startup.
+    Always,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServer {
     pub command: String,
@@ -302,6 +313,24 @@ pub struct McpServer {
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub startup: McpStartup,
+}
+
+impl McpServer {
+    /// Whether this server should connect immediately at app startup.
+    pub fn boots_at_startup(&self, name: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.startup {
+            McpStartup::Always => true,
+            McpStartup::Auto => {
+                let n = name.to_ascii_lowercase();
+                n.contains("mnemai") || n == "memory" || n.ends_with("-memory")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,6 +578,7 @@ pub fn aura_code_servers_in(home: &Path) -> Vec<(String, McpServer)> {
                     args: s.args,
                     env: s.env,
                     enabled: true,
+                startup: Default::default(),
                 },
             )
         })
@@ -644,12 +674,33 @@ pub fn load_api_key() -> Option<String> {
     load_api_key_named("DEEPSEEK_API_KEY")
 }
 
+/// Reject obviously malformed API keys/tokens (e.g. pasted prose containing whitespace).
+pub fn validate_key_value(key_name: &str, value: &str) -> std::result::Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let is_token_slot = key_name.ends_with("_API_KEY")
+        || key_name.ends_with("_API_TOKEN")
+        || key_name.ends_with("_TOKEN");
+    if is_token_slot && trimmed.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{key_name} contains whitespace (looks like pasted text rather than a token)"
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically persist an env-style key or endpoint override into `~/.aura/keys.json`
 /// with 0600 permissions. Passing an empty value removes that entry.
 pub fn save_key_named(key_name: &str, value: &str) -> std::io::Result<()> {
     let key_name = key_name.trim();
     if key_name.is_empty() {
         return Ok(());
+    }
+    let trimmed = value.trim();
+    if let Err(msg) = validate_key_value(key_name, trimmed) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
     }
     let dir = aura_home();
     std::fs::create_dir_all(&dir)?;
@@ -660,7 +711,6 @@ pub fn save_key_named(key_name: &str, value: &str) -> std::io::Result<()> {
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    let trimmed = value.trim();
     if trimmed.is_empty() {
         map.remove(key_name);
     } else {
@@ -819,6 +869,7 @@ pub fn with_default_plugins(mut plugins: Plugins) -> Plugins {
                 args: vec!["serve".into()],
                 env: Default::default(),
                 enabled: true,
+                startup: Default::default(),
             },
         );
         return plugins;
@@ -838,6 +889,7 @@ pub fn with_default_plugins(mut plugins: Plugins) -> Plugins {
                     args: vec![cmd.to_string()],
                     env: Default::default(),
                     enabled: true,
+                startup: Default::default(),
                 },
             );
             break;
@@ -891,6 +943,7 @@ pub fn detect_chrome_server() -> Option<(String, McpServer)> {
                     args: vec![candidate.into()],
                     env: Default::default(),
                     enabled: true,
+                startup: Default::default(),
                 },
             ));
         }
@@ -1040,6 +1093,7 @@ mod tests {
                 args: vec!["serve".into()],
                 env: Default::default(),
                 enabled: true,
+                startup: Default::default(),
             },
         );
         plugins.save().unwrap();
@@ -1099,6 +1153,7 @@ mod tests {
                 args: vec!["serve".into()],
                 env: Default::default(),
                 enabled: true,
+                startup: Default::default(),
             },
         );
         let out = with_default_plugins(plugins);

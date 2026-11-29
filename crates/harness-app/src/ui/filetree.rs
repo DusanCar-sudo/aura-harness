@@ -8,6 +8,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileTreeAction {
+    OpenInEditor(PathBuf),
+    MentionInChat(PathBuf),
+    OpenTerminal(PathBuf),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileTreeState {
     pub root: PathBuf,
@@ -82,9 +89,9 @@ impl FileTreeState {
             .map(|_| ())
     }
 
-    /// Returns a clicked file path, if any.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
-        let mut clicked: Option<PathBuf> = None;
+    /// Returns an action for the workspace (open in editor, mention in chat, open terminal).
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<FileTreeAction> {
+        let mut action: Option<FileTreeAction> = None;
         if self.current.as_os_str().is_empty() {
             self.current = self.root.clone();
         }
@@ -94,73 +101,122 @@ impl FileTreeState {
         }
         let _ = self.base();
 
-        ui.horizontal(|ui| {
-            ui.small("Location:");
-            ui.small(self.current.display().to_string());
-            if ui.small_button("root").on_hover_text("Go to workspace root").clicked() && self.current != self.root
-            {
-                self.current = self.root.clone();
-                self.expanded.clear();
-            }
-            if self.current != self.root {
-                if let Some(parent) = self.current.parent() {
-                    if ui.small_button("up").on_hover_text("One level up").clicked() {
-                        self.current = parent.to_path_buf();
+        egui::Frame::none()
+            .fill(crate::theme::card())
+            .stroke(egui::Stroke::new(1.0_f32, crate::theme::border_subtle()))
+            .rounding(egui::Rounding::same(7.0))
+            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("PATH")
+                            .color(crate::theme::faint())
+                            .strong()
+                            .size(10.0),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(self.current.display().to_string())
+                                .color(crate::theme::text_secondary())
+                                .monospace()
+                                .size(11.2),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if crate::ui::ghost_button(ui, "Root")
+                        .on_hover_text("Go to workspace root")
+                        .clicked()
+                        && self.current != self.root
+                    {
+                        self.current = self.root.clone();
                         self.expanded.clear();
                     }
-                }
-            }
-            if ui.small_button("new file").on_hover_text("Create a file here").clicked() {
-                self.creating = Some((self.current.clone(), String::new(), false));
-            }
-            if ui.small_button("new dir").on_hover_text("Create a folder here").clicked() {
-                self.creating = Some((self.current.clone(), String::new(), true));
-            }
-            if self.current != self.root
-                && ui
-                    .small_button("set root")
-                    .on_hover_text("Make this folder the project root — the Preview tab looks here for a build")
+                    if self.current != self.root {
+                        if let Some(parent) = self.current.parent() {
+                            if crate::ui::ghost_button(ui, "↑ Up")
+                                .on_hover_text("One level up")
+                                .clicked()
+                            {
+                                self.current = parent.to_path_buf();
+                                self.expanded.clear();
+                            }
+                        }
+                    }
+                    if crate::ui::ghost_button(ui, "+ File")
+                        .on_hover_text("Create a file here")
+                        .clicked()
+                    {
+                        self.creating = Some((self.current.clone(), String::new(), false));
+                    }
+                    if crate::ui::ghost_button(ui, "+ Dir")
+                        .on_hover_text("Create a folder here")
+                        .clicked()
+                    {
+                        self.creating = Some((self.current.clone(), String::new(), true));
+                    }
+                    if self.current != self.root
+                        && crate::ui::clickable_pill(
+                            ui,
+                            "Set root",
+                            crate::theme::accent(),
+                            false,
+                        )
+                        .on_hover_text(
+                            "Make this folder the project root — the Preview tab looks here for a build",
+                        )
+                        .clicked()
+                    {
+                        self.root = self.current.clone();
+                        self.root_changed = true;
+                        self.expanded.clear();
+                    }
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    crate::ui::text_edit(
+                        ui,
+                        &mut self.filter,
+                        crate::ui::TextEditSpec::singleline()
+                            .hint("Filter files by name or path…")
+                            .width((ui.available_width() - 82.0).max(110.0)),
+                    );
+                    if crate::ui::clickable_pill(
+                        ui,
+                        if self.show_hidden {
+                            "Hidden: on"
+                        } else {
+                            "Hidden: off"
+                        },
+                        crate::theme::dim(),
+                        self.show_hidden,
+                    )
+                    .on_hover_text("Also list dotfiles and heavy folders (target, node_modules)")
                     .clicked()
-            {
-                self.root = self.current.clone();
-                self.root_changed = true;
-                self.expanded.clear();
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            crate::ui::text_edit(
-                ui,
-                &mut self.filter,
-                crate::ui::TextEditSpec::singleline().hint("filter (name or path)"),
-            );
-            if ui
-                .small_button(if self.show_hidden {
-                    "hidden: on"
-                } else {
-                    "hidden: off"
-                })
-                .on_hover_text("Also list dotfiles and heavy folders (target, node_modules)")
-                .clicked()
-            {
-                self.show_hidden = !self.show_hidden;
-                self.expanded.clear();
-            }
-        });
+                    {
+                        self.show_hidden = !self.show_hidden;
+                        self.expanded.clear();
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 1.5;
 
         self.show_dir(
             ui,
             self.current.clone(),
             0,
             &self.filter.to_lowercase(),
-            &mut clicked,
+            &mut action,
         );
         self.show_editors(ui);
 
         if let Some(err) = &self.error {
             ui.colored_label(crate::theme::danger(), err);
         }
-        clicked
+        action
     }
 
     fn show_dir(
@@ -169,7 +225,7 @@ impl FileTreeState {
         dir: PathBuf,
         depth: usize,
         filter: &str,
-        clicked: &mut Option<PathBuf>,
+        action: &mut Option<FileTreeAction>,
     ) {
         if depth > self.max_depth {
             return;
@@ -185,88 +241,262 @@ impl FileTreeState {
                 let haystack = p.to_string_lossy().to_lowercase();
                 if !haystack.contains(filter) {
                     if is_dir {
-                        self.show_dir(ui, p, depth + 1, filter, clicked);
+                        self.show_dir(ui, p, depth + 1, filter, action);
                     }
                     continue;
                 }
             }
 
-            // One row per line; children render below, never beside.
-            ui.horizontal(|ui| {
-                for _ in 0..depth {
-                    ui.add_space(12.0);
+            // Clean hover-interactive row; right-click or hover reveals actions without
+            // painting a permanent column of boxed buttons down the edge.
+            let row_w = ui.available_width();
+            let row_h = 24.0;
+            let row_id = ui.make_persistent_id(("ft-row", p.as_path()));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
+            let hovered = ui.rect_contains_pointer(rect);
+            let actions_w = if hovered {
+                if is_dir { 62.0 } else { 64.0 }
+            } else {
+                0.0
+            };
+            let main_rect = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2((rect.right() - actions_w).max(rect.left() + 24.0), rect.bottom()),
+            );
+            let main_resp = ui
+                .interact(main_rect, row_id.with("main"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if is_dir {
+                    format!("{}\nClick to expand/collapse · right-click for actions", p.display())
+                } else {
+                    format!(
+                        "{}\nClick to open in Code Editor · hover @ to mention · right-click for actions",
+                        p.display()
+                    )
+                });
+
+            if ui.is_rect_visible(rect) {
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, egui::Rounding::same(5.0), crate::theme::card());
                 }
+                let indent = 6.0 + (depth as f32) * 13.0;
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + indent, rect.top()),
+                    egui::pos2(
+                        (rect.right() - actions_w - 4.0).max(rect.left() + indent),
+                        rect.bottom(),
+                    ),
+                );
                 if is_dir {
                     let expanded = self.expanded.contains(&p);
                     let icon = if expanded { "▾" } else { "▸" };
-                    if ui.button(format!("{} {}", icon, name)).clicked() {
-                        if expanded {
-                            self.expanded.remove(&p);
+                    ui.painter().with_clip_rect(clip).text(
+                        egui::pos2(rect.left() + indent, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{icon}  {name}"),
+                        egui::FontId::proportional(12.3),
+                        crate::theme::accent(),
+                    );
+                } else {
+                    ui.painter().with_clip_rect(clip).text(
+                        egui::pos2(rect.left() + indent + 11.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &name,
+                        egui::FontId::proportional(12.3),
+                        if hovered {
+                            crate::theme::text()
                         } else {
-                            self.expanded.insert(p.clone());
-                        }
+                            crate::theme::text_secondary()
+                        },
+                    );
+                }
+            }
+
+            if hovered {
+                let copy_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 38.0, rect.center().y - 9.0),
+                    egui::vec2(34.0, 18.0),
+                );
+                let copy_resp = ui
+                    .interact(copy_rect, row_id.with("copy"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Copy full path to clipboard");
+                if ui.is_rect_visible(rect) {
+                    if copy_resp.hovered() {
+                        ui.painter().rect_filled(
+                            copy_rect,
+                            egui::Rounding::same(4.0),
+                            crate::theme::bubble(),
+                        );
                     }
-                    if ui
-                        .small_button("in")
-                        .on_hover_text("Hop into folder")
-                        .clicked()
-                    {
+                    ui.painter().text(
+                        copy_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "copy",
+                        egui::FontId::proportional(10.5),
+                        if copy_resp.hovered() {
+                            crate::theme::accent()
+                        } else {
+                            crate::theme::dim()
+                        },
+                    );
+                }
+                if copy_resp.clicked() {
+                    self.copy_path(ui, &p);
+                }
+
+                if is_dir {
+                    let in_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 60.0, rect.center().y - 9.0),
+                        egui::vec2(20.0, 18.0),
+                    );
+                    let in_resp = ui
+                        .interact(in_rect, row_id.with("in"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Hop into folder");
+                    if ui.is_rect_visible(rect) {
+                        if in_resp.hovered() {
+                            ui.painter().rect_filled(
+                                in_rect,
+                                egui::Rounding::same(4.0),
+                                crate::theme::bubble(),
+                            );
+                        }
+                        ui.painter().text(
+                            in_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "↳",
+                            egui::FontId::proportional(11.5),
+                            if in_resp.hovered() {
+                                crate::theme::accent()
+                            } else {
+                                crate::theme::dim()
+                            },
+                        );
+                    }
+                    if in_resp.clicked() {
                         self.current = p.clone();
                         self.expanded.clear();
                     }
                 } else {
-                    if ui
-                        .button(format!("  {}", name))
-                        .on_hover_text(p.display().to_string())
-                        .clicked()
-                    {
-                        *clicked = Some(p.clone());
+                    let mention_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 62.0, rect.center().y - 9.0),
+                        egui::vec2(20.0, 18.0),
+                    );
+                    let mention_resp = ui
+                        .interact(mention_rect, row_id.with("mention"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Insert @path in chat composer");
+                    if ui.is_rect_visible(rect) {
+                        if mention_resp.hovered() {
+                            ui.painter().rect_filled(
+                                mention_rect,
+                                egui::Rounding::same(4.0),
+                                crate::theme::bubble(),
+                            );
+                        }
+                        ui.painter().text(
+                            mention_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "@",
+                            egui::FontId::proportional(11.0),
+                            if mention_resp.hovered() {
+                                crate::theme::accent()
+                            } else {
+                                crate::theme::dim()
+                            },
+                        );
+                    }
+                    if mention_resp.clicked() {
+                        *action = Some(FileTreeAction::MentionInChat(p.clone()));
                     }
                 }
+            }
+
+            if main_resp.clicked() {
+                if is_dir {
+                    if self.expanded.contains(&p) {
+                        self.expanded.remove(&p);
+                    } else {
+                        self.expanded.insert(p.clone());
+                    }
+                } else {
+                    *action = Some(FileTreeAction::OpenInEditor(p.clone()));
+                }
+            }
+
+            main_resp.context_menu(|ui| {
+                ui.small("Actions");
+                if !is_dir {
+                    if ui.button("Open in Code Editor").clicked() {
+                        *action = Some(FileTreeAction::OpenInEditor(p.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Insert @path in chat").clicked() {
+                        *action = Some(FileTreeAction::MentionInChat(p.clone()));
+                        ui.close_menu();
+                    }
+                }
+                let term_dir = if is_dir {
+                    p.clone()
+                } else {
+                    p.parent().unwrap_or(&p).to_path_buf()
+                };
+                if ui.button("Open in terminal").clicked() {
+                    *action = Some(FileTreeAction::OpenTerminal(term_dir));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Copy path").clicked() {
+                    self.copy_path(ui, &p);
+                    ui.close_menu();
+                }
+                if ui.button("Open externally").clicked() {
+                    if let Err(e) = Self::open_externally(&p) {
+                        self.fail("open", &p, e);
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Open containing folder").clicked() {
+                    let dir = p.parent().unwrap_or(&p);
+                    if let Err(e) = Self::open_externally(dir) {
+                        self.fail("open", dir, e);
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Rename…").clicked() {
+                    self.editing = Some((p.clone(), name.clone()));
+                    ui.close_menu();
+                }
+                if is_dir {
+                    if ui.button("Hop into folder").clicked() {
+                        self.current = p.clone();
+                        self.expanded.clear();
+                        ui.close_menu();
+                    }
+                    if ui.button("New file here").clicked() {
+                        self.creating = Some((p.clone(), String::new(), false));
+                        ui.close_menu();
+                    }
+                    if ui.button("New folder here").clicked() {
+                        self.creating = Some((p.clone(), String::new(), true));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
                 if ui
-                    .small_button("copy")
-                    .on_hover_text("Copy full path to clipboard")
+                    .button(egui::RichText::new("Delete…").color(crate::theme::danger()))
                     .clicked()
                 {
-                    self.copy_path(ui, &p);
+                    self.deleting = Some(p.clone());
+                    ui.close_menu();
                 }
-                ui.menu_button("•••", |ui| {
-                    ui.small("Actions for this entry");
-                    if ui.button("Copy path").clicked() {
-                        self.copy_path(ui, &p);
-                    }
-                    if ui.button("Open").clicked() {
-                        if let Err(e) = Self::open_externally(&p) {
-                            self.fail("open", &p, e);
-                        }
-                    }
-                    if ui.button("Open containing folder").clicked() {
-                        let dir = p.parent().unwrap_or(&p);
-                        if let Err(e) = Self::open_externally(dir) {
-                            self.fail("open", dir, e);
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Rename…").clicked() {
-                        self.editing = Some((p.clone(), name.clone()));
-                    }
-                    if is_dir {
-                        if ui.button("New file here").clicked() {
-                            self.creating = Some((p.clone(), String::new(), false));
-                        }
-                        if ui.button("New folder here").clicked() {
-                            self.creating = Some((p.clone(), String::new(), true));
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Delete…").clicked() {
-                        self.deleting = Some(p.clone());
-                    }
-                });
             });
 
             if is_dir && self.expanded.contains(&p) {
-                self.show_dir(ui, p, depth + 1, filter, clicked);
+                self.show_dir(ui, p, depth + 1, filter, action);
             }
         }
     }

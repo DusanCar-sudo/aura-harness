@@ -78,35 +78,26 @@ pub fn show(ui: &mut Ui, state: &mut PaletteState, draft: &mut String) -> Option
     }
 
     egui::Frame::none()
-        .fill(theme::bubble())
+        .fill(theme::card())
         .stroke(egui::Stroke::new(
             1.0_f32,
-            theme::accent().gamma_multiply(0.5),
+            theme::badge_stroke(theme::accent()),
         ))
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::same(8.0))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                crate::ui::pill_badge(ui, "COMMANDS", theme::accent());
                 ui.label(
-                    RichText::new("Commands")
-                        .strong()
-                        .color(theme::accent())
-                        .small(),
-                );
-                ui.label(
-                    RichText::new("↑↓ move · Enter run · Tab complete · Esc close")
+                    RichText::new("↑↓ navigate · Enter run · Tab complete · Esc dismiss")
                         .color(theme::dim())
                         .small(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} match(es)", hits.len()))
-                            .color(theme::dim())
-                            .small(),
-                    );
+                    crate::ui::pill_badge(ui, &format!("{}", hits.len()), theme::dim());
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(4.0);
 
             if hits.is_empty() {
                 ui.label(

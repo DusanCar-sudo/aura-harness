@@ -25,6 +25,7 @@ async fn connects_to_mnemai_and_lists_its_memory_tools() {
         args: vec!["serve".into()],
         env: Default::default(),
         enabled: true,
+                startup: Default::default(),
     };
 
     let mut conn = McpConnection::connect("mnemai", &server)
@@ -56,6 +57,7 @@ async fn a_missing_server_fails_instead_of_hanging() {
         args: vec![],
         env: Default::default(),
         enabled: true,
+                startup: Default::default(),
     };
     assert!(McpConnection::connect("ghost", &server).await.is_err());
 }

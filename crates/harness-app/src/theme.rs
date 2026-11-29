@@ -306,6 +306,12 @@ fn current() -> Palette {
 
 // ---- accessors used by every panel ---------------------------------------
 
+pub fn bg() -> Color32 {
+    current().bg
+}
+pub fn panel() -> Color32 {
+    current().panel
+}
 pub fn card() -> Color32 {
     current().card
 }
@@ -318,14 +324,32 @@ pub fn bubble() -> Color32 {
 pub fn text() -> Color32 {
     current().text
 }
+pub fn text_secondary() -> Color32 {
+    text_secondary_for(current())
+}
 pub fn dim() -> Color32 {
     current().dim
+}
+pub fn faint() -> Color32 {
+    let d = current().dim;
+    Color32::from_rgba_unmultiplied(d.r(), d.g(), d.b(), 145)
 }
 pub fn accent() -> Color32 {
     current().accent
 }
+pub fn accent_soft() -> Color32 {
+    let a = current().accent;
+    let alpha = if current().dark { 36 } else { 28 };
+    Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), alpha)
+}
 pub fn structure() -> Color32 {
     current().structure
+}
+pub fn border_subtle() -> Color32 {
+    border_subtle_for(current())
+}
+pub fn border_strong() -> Color32 {
+    border_strong_for(current())
 }
 pub fn on_accent() -> Color32 {
     current().on_accent
@@ -339,16 +363,148 @@ pub fn warn() -> Color32 {
 pub fn ok() -> Color32 {
     current().ok
 }
+#[allow(dead_code)]
+pub fn info() -> Color32 {
+    current().info
+}
+#[allow(dead_code)]
+pub fn is_dark() -> bool {
+    current().dark
+}
+
+pub fn badge_fill(color: Color32) -> Color32 {
+    let alpha = if current().dark { 34 } else { 26 };
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+pub fn badge_stroke(color: Color32) -> Color32 {
+    let alpha = if current().dark { 96 } else { 84 };
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn text_secondary_for(p: Palette) -> Color32 {
+    let mix = |a: u8, b: u8| ((a as u16 * 72 + b as u16 * 28) / 100) as u8;
+    Color32::from_rgb(
+        mix(p.text.r(), p.dim.r()),
+        mix(p.text.g(), p.dim.g()),
+        mix(p.text.b(), p.dim.b()),
+    )
+}
+
+fn border_subtle_for(p: Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 24)
+    }
+}
+
+fn border_strong_for(p: Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 44)
+    }
+}
+
+/// Load crisp system proportional and monospace fonts ahead of egui's bundled
+/// fallbacks (keeping egui's symbol/emoji fonts underneath so glyphs never
+/// render as missing boxes). Safe on machines without these paths.
+pub fn install_fonts(ctx: &Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut changed = false;
+
+    let sans_candidates = [
+        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        "/usr/share/fonts/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/TTF/Inter-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "aura-sans".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "aura-sans".to_owned());
+            }
+            changed = true;
+            break;
+        }
+    }
+
+    let mono_candidates = [
+        "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "aura-mono".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                fam.insert(0, "aura-mono".to_owned());
+            }
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.push("aura-mono".to_owned());
+            }
+            changed = true;
+            break;
+        }
+    }
+
+    if changed {
+        ctx.set_fonts(fonts);
+    }
+}
+
 /// Apply a theme to egui and make it the palette the panels read.
 pub fn apply(ctx: &Context, choice: ThemeChoice) {
     let p = palette_for(choice);
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = p;
 
     let mut style = (*ctx.style()).clone();
+    style.animation_time = 0.14;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 4.0);
-    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(14.0);
+    style.spacing.menu_margin = egui::Margin::same(6.0);
+    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.bar_inner_margin = 2.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.floating = true;
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(12.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(12.5, egui::FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+    );
     ctx.set_style(style);
+
+    let subtle = border_subtle_for(p);
+    let strong = border_strong_for(p);
+    let secondary = text_secondary_for(p);
 
     let mut v = if p.dark {
         Visuals::dark()
@@ -364,46 +520,97 @@ pub fn apply(ctx: &Context, choice: ThemeChoice) {
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.danger;
-    v.window_stroke = Stroke::new(1.0_f32, p.structure);
-    v.window_rounding = Rounding::same(8.0);
-    v.selection.bg_fill = p.structure;
+    v.window_stroke = Stroke::new(1.0_f32, strong);
+    v.window_rounding = Rounding::same(10.0);
+    v.menu_rounding = Rounding::same(8.0);
+    let shadow_alpha = if p.dark { 96 } else { 28 };
+    let shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 8.0),
+        blur: 22.0,
+        spread: 0.0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
+    };
+    v.window_shadow = shadow;
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 4.0),
+        blur: 14.0,
+        spread: 0.0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
+    };
+    v.selection.bg_fill = p.accent.gamma_multiply(0.24);
     v.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
-    let rounding = Rounding::same(6.0);
+    let rounding = Rounding::same(7.0);
     v.widgets.noninteractive.bg_fill = p.panel;
     v.widgets.noninteractive.weak_bg_fill = p.panel;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.structure);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, subtle);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, secondary);
     v.widgets.noninteractive.rounding = rounding;
 
     v.widgets.inactive.bg_fill = p.card;
     v.widgets.inactive.weak_bg_fill = p.card;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.structure);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, subtle);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.inactive.rounding = rounding;
+    v.widgets.inactive.expansion = 0.0;
 
     v.widgets.hovered.bg_fill = p.bubble;
     v.widgets.hovered.weak_bg_fill = p.bubble;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent.gamma_multiply(0.7));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.hovered.rounding = rounding;
+    v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = p.structure;
     v.widgets.active.weak_bg_fill = p.structure;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.active.rounding = rounding;
+    v.widgets.active.expansion = 0.0;
+
+    v.widgets.open.bg_fill = p.bubble;
+    v.widgets.open.weak_bg_fill = p.bubble;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.open.rounding = rounding;
+    v.widgets.open.expansion = 0.0;
 
     ctx.set_visuals(v);
 }
 
 /// A four-stripe accent bar, drawn to the given width.
 pub fn stripes(ui: &mut egui::Ui, width: f32) {
+    stripes_height(ui, width, 2.5);
+}
+
+/// A four-stripe accent bar with explicit height.
+pub fn stripes_height(ui: &mut egui::Ui, width: f32, height: f32) {
     let p = current();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let step = rect.width() / p.stripes.len() as f32;
     let painter = ui.painter();
     for (i, color) in p.stripes.iter().enumerate() {
         let min = egui::pos2(rect.min.x + step * i as f32, rect.min.y);
+        let rounding = if i == 0 {
+            Rounding {
+                nw: 1.5,
+                sw: 1.5,
+                ne: 0.0,
+                se: 0.0,
+            }
+        } else if i + 1 == p.stripes.len() {
+            Rounding {
+                nw: 0.0,
+                sw: 0.0,
+                ne: 1.5,
+                se: 1.5,
+            }
+        } else {
+            Rounding::ZERO
+        };
         painter.rect_filled(
             egui::Rect::from_min_size(min, egui::vec2(step, rect.height())),
-            Rounding::ZERO,
+            rounding,
             *color,
         );
     }

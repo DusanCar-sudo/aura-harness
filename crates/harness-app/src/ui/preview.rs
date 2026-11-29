@@ -267,8 +267,9 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
     state.tick(ctx);
     state.poll(ctx);
 
-    // ---- toolbar -----------------------------------------------------------
+    // ---- toolbar & segmented artifact selector ----------------------------
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         if ui
             .add_enabled(!state.busy, egui::Button::new("⟳ Refresh"))
             .on_hover_text("Re-capture the build now")
@@ -276,16 +277,28 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
         {
             state.refresh(ctx);
         }
-        ui.checkbox(&mut state.auto, "auto")
-            .on_hover_text("Re-render whenever the build changes");
-        if ui.small_button("↻ Rescan").clicked() {
+        if crate::ui::clickable_pill(
+            ui,
+            if state.auto { "✓ Auto" } else { "Auto: off" },
+            theme_accent(),
+            state.auto,
+        )
+        .on_hover_text("Re-render automatically whenever build files change")
+        .clicked()
+        {
+            state.auto = !state.auto;
+        }
+        if crate::ui::ghost_button(ui, "↻ Rescan")
+            .on_hover_text("Re-scan workspace for web, APK, or game targets")
+            .clicked()
+        {
             state.force_rescan(root);
         }
         let can_open = matches!(&state.target, Target::Web { .. });
-        if ui
-            .add_enabled(can_open, egui::Button::new("↗ Open"))
-            .on_hover_text("Open this build in your default browser")
-            .clicked()
+        if can_open
+            && crate::ui::ghost_button(ui, "↗ Open")
+                .on_hover_text("Open this build in your default browser")
+                .clicked()
         {
             if let Some(s) = &state.server {
                 let url = s.url();
@@ -297,25 +310,28 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
             }
         }
         if state.busy {
-            ui.label(egui::RichText::new("rendering…").weak());
+            ui.add(egui::Spinner::new().size(11.0).color(theme_accent()));
+            ui.label(egui::RichText::new("rendering…").weak().small());
         }
     });
+    ui.add_space(4.0);
 
-    // ---- what kind of artifact to look for --------------------------------
-    ui.horizontal(|ui| {
-        ui.small("look for");
-        for kind in [Kind::Auto, Kind::Web, Kind::Android, Kind::Game] {
-            if ui
-                .selectable_label(state.kind == kind, kind.label())
-                .on_hover_text("Which kind of artifact to look for (Auto guesses)")
-                .clicked()
-            {
-                state.set_kind(kind, root);
-            }
-        }
-    });
+    let mut chosen_kind = state.kind;
+    if crate::ui::segmented_tabs(
+        ui,
+        &mut chosen_kind,
+        &[
+            (Kind::Auto, Kind::Auto.label()),
+            (Kind::Web, Kind::Web.label()),
+            (Kind::Android, Kind::Android.label()),
+            (Kind::Game, Kind::Game.label()),
+        ],
+    ) {
+        state.set_kind(chosen_kind, root);
+    }
+    ui.add_space(6.0);
 
-    // ---- target line -------------------------------------------------------
+    // ---- target card ------------------------------------------------------
     let (label, detail) = match &state.target {
         Target::None => (state.target.label().to_string(), String::new()),
         Target::Web { root: w } => (
@@ -337,31 +353,30 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
         ),
         Target::Game { label: kind, .. } => (state.target.label().to_string(), kind.clone()),
     };
-    let target_line = if detail.is_empty() {
-        label
-    } else {
-        format!("{label} · {detail}")
-    };
-    ui.label(
-        egui::RichText::new(target_line)
-            .strong()
-            .color(theme_accent()),
-    );
-    if let Target::Web { .. } = &state.target {
-        if let Some(s) = &state.server {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(s.url()).small().color(theme_dim()));
-                if ui
-                    .small_button("copy")
-                    .on_hover_text("Copy the preview URL")
-                    .clicked()
-                {
-                    ui.ctx().copy_text(s.url());
-                }
-            });
+    crate::ui::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            crate::ui::pill_badge(ui, &label, theme_accent());
+            if !detail.is_empty() {
+                ui.label(
+                    egui::RichText::new(&detail)
+                        .strong()
+                        .color(crate::theme::text())
+                        .size(12.5),
+                );
+            }
+        });
+        if let Target::Web { .. } = &state.target {
+            if let Some(s) = &state.server {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(s.url()).monospace().small().color(theme_dim()));
+                    if crate::ui::ghost_button(ui, "Copy URL").clicked() {
+                        ui.ctx().copy_text(s.url());
+                    }
+                });
+            }
         }
-    }
-    ui.separator();
+    });
+    ui.add_space(6.0);
 
     // ---- status ------------------------------------------------------------
     if let Some(err) = &state.error {
@@ -373,7 +388,9 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
     if state.shot.is_some() {
         paint_shot(ui, state);
     } else {
-        empty_state(ui, ctx, state, root);
+        crate::ui::section_card(ui, |ui| {
+            empty_state(ui, ctx, state, root);
+        });
     }
 }
 

@@ -193,6 +193,10 @@ impl Member {
             }
             LoopEvent::TurnComplete(_) => {}
             LoopEvent::StepsUpdated(_) => {}
+            LoopEvent::Subagent(_) => {}
+            LoopEvent::KeyRotated(msg) => {
+                self.last_tool = truncate_for_display(&msg, 120);
+            }
             LoopEvent::Finished { .. } => self.status = MemberStatus::Done,
             LoopEvent::Failed(message) => {
                 self.status = MemberStatus::Error;
@@ -807,6 +811,7 @@ pub enum SwarmAction {
     Stop,
     SaveConfig,
     SendToChat(String),
+    OpenKanban,
 }
 
 /// Draw the Agents crew, with dropdown model choosers for lead & every subagent.
@@ -819,6 +824,22 @@ pub fn show(
 ) -> Option<SwarmAction> {
     let mut action = None;
     let busy = swarm.busy();
+
+    ui.horizontal(|ui| {
+        if crate::ui::clickable_pill(ui, "◆  Open Kanban Board", theme::accent(), true)
+            .on_hover_text("Open the graphical 4-lane Subagent Kanban Board popup window (Ctrl+K)")
+            .clicked()
+        {
+            action = Some(SwarmAction::OpenKanban);
+        }
+        ui.label(
+            RichText::new("Ctrl+K")
+                .color(theme::faint())
+                .monospace()
+                .size(10.5),
+        );
+    });
+    ui.add_space(4.0);
 
     let main_name = if config.model_id.trim().is_empty() {
         "Main model".to_string()
@@ -948,71 +969,82 @@ pub fn show(
 
     // The task lives here, not in the chat composer: the crew is scratch work
     // and must not compete with an open conversation for the draft.
-    ui.add_space(2.0);
-    text_edit(
-        ui,
-        task,
-        TextEditSpec::multiline().rows(3).hint("Task for the crew…"),
-    );
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(swarm.headline()).color(theme::dim()).small());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if busy {
-                if ui
-                    .small_button("Stop")
-                    .on_hover_text("Stop the crew and discard what has streamed")
-                    .clicked()
-                {
-                    action = Some(SwarmAction::Stop);
-                }
-            } else {
-                let any_enabled = config.agents.iter().any(|a| a.enabled);
-                let ready = !task.trim().is_empty() && any_enabled;
-                let hint = if !any_enabled {
-                    "Enable at least one subagent above"
-                } else if ready {
-                    "Run lead + enabled subagents concurrently with their chosen dropdown models"
+    ui.add_space(4.0);
+    crate::ui::section_card(ui, |ui| {
+        text_edit(
+            ui,
+            task,
+            TextEditSpec::multiline()
+                .rows(3)
+                .frame(false)
+                .width(f32::INFINITY)
+                .hint("Describe the task for the orchestrator + specialist crew…"),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            crate::ui::pill_badge(ui, &swarm.headline(), theme::accent());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if busy {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("■ Stop").color(egui::Color32::WHITE).strong(),
+                            )
+                            .fill(theme::danger())
+                            .rounding(egui::Rounding::same(6.0)),
+                        )
+                        .on_hover_text("Stop the crew and discard what has streamed")
+                        .clicked()
+                    {
+                        action = Some(SwarmAction::Stop);
+                    }
                 } else {
-                    "Type the task for the crew above — Run unlocks once there is text"
-                };
-                if ui
-                    .add_enabled(ready, egui::Button::new("Run").small())
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    action = Some(SwarmAction::Run);
-                }
-                if swarm.phase == Phase::Done {
-                    if let Some(lead) = swarm.members.first() {
-                        if !lead.answer.trim().is_empty()
-                            && ui
-                                .small_button("To chat")
-                                .on_hover_text("Insert the crew verdict into your chat composer")
-                                .clicked()
-                        {
-                            let (_, verdict) = parse_review(&lead.answer);
-                            let body = if verdict.is_empty() {
-                                lead.answer.clone()
-                            } else {
-                                verdict
-                            };
-                            action = Some(SwarmAction::SendToChat(format!(
-                                "Crew recommendation:\n{body}"
-                            )));
+                    let any_enabled = config.agents.iter().any(|a| a.enabled);
+                    let ready = !task.trim().is_empty() && any_enabled;
+                    let hint = if !any_enabled {
+                        "Enable at least one subagent above"
+                    } else if ready {
+                        "Run lead + enabled subagents concurrently with their chosen dropdown models"
+                    } else {
+                        "Type the task for the crew above — Run unlocks once there is text"
+                    };
+                    if crate::ui::primary_button(ui, "▶ Run crew", ready)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && ready
+                    {
+                        action = Some(SwarmAction::Run);
+                    }
+                    if swarm.phase == Phase::Done {
+                        if let Some(lead) = swarm.members.first() {
+                            if !lead.answer.trim().is_empty()
+                                && crate::ui::ghost_button(ui, "To chat")
+                                    .on_hover_text("Insert the crew verdict into your chat composer")
+                                    .clicked()
+                            {
+                                let (_, verdict) = parse_review(&lead.answer);
+                                let body = if verdict.is_empty() {
+                                    lead.answer.clone()
+                                } else {
+                                    verdict
+                                };
+                                action = Some(SwarmAction::SendToChat(format!(
+                                    "Crew recommendation:\n{body}"
+                                )));
+                            }
                         }
                     }
+                    if crate::ui::ghost_button(ui, "Save report")
+                        .on_hover_text(
+                            "Write this run — task, jobs, scores, standings — to a markdown report",
+                        )
+                        .clicked()
+                    {
+                        swarm.export_report(task);
+                    }
                 }
-                if ui
-                    .small_button("Save report")
-                    .on_hover_text(
-                        "Write this run — task, jobs, scores, standings — to a markdown report",
-                    )
-                    .clicked()
-                {
-                    swarm.export_report(task);
-                }
-            }
+            });
         });
     });
     if let Some(report) = &swarm.last_report {

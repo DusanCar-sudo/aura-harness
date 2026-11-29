@@ -12,9 +12,9 @@ pub use anthropic::stream_chat as stream_anthropic;
 pub use google::stream_chat as stream_google;
 
 pub use descriptors::{
-    api_env_for, base_url_for, custom_providers, detect_provider_kind, get_api_key_for_model,
-    provider_family, set_custom_providers, strip_routing_prefix, ProviderDescriptor,
-    TransportClass, KNOWN_PROVIDERS,
+    api_env_for, api_envs_for_model, base_url_for, custom_providers, detect_provider_kind,
+    get_api_key_for_model, provider_family, set_custom_providers, strip_routing_prefix,
+    ProviderDescriptor, TransportClass, KNOWN_PROVIDERS,
 };
 
 /// Coerce serialized tool arguments into a JSON object (`Struct` / dict).

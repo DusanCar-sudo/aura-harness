@@ -47,6 +47,8 @@ pub enum SettingsAction {
     Reconnect,
     /// Open the full provider → model factory.
     OpenModelFactory,
+    /// Open Model Factory filtered to Free tiers & 4-account key pools (starting on Kilo Code).
+    OpenFreeProviders,
     /// Open Model Factory straight to "+ Add custom provider".
     OpenAddProvider,
     /// Switch to the Agents crew panel.
@@ -73,10 +75,10 @@ impl SettingsTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Model => "Model",
-            Self::Appearance => "Appearance & voice",
-            Self::Agent => "Agent setup",
-            Self::Plugins => "Plugins",
+            Self::Model => "Model & Providers",
+            Self::Appearance => "Appearance & Voice",
+            Self::Agent => "Agent Setup",
+            Self::Plugins => "Plugins & MCP",
         }
     }
 }
@@ -98,44 +100,71 @@ pub struct SettingsState<'a> {
 pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction> {
     let mut action = None;
 
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Settings")
-                .color(theme::accent())
-                .strong()
-                .size(18.0),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Close").clicked() {
-                action = Some(SettingsAction::Close);
-            }
-        });
-    });
-    theme::stripes(ui, ui.available_width().min(180.0));
-    ui.add_space(6.0);
-
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Ensure the universal selector always has a model id.
-            if state.config.model_id.trim().is_empty() {
-                state.config.model_id = "deepseek-flash".to_string();
-            }
-            let family = models::provider_for_model(&state.config.model_id);
-            let provider_name = models::provider(family).map(|p| p.name).unwrap_or(family);
-            if state.config.base_url.is_none() {
-                state.config.base_url = harness_core::provider::base_url_for(&state.config.model_id);
-            }
-
-            let tab_id = egui::Id::new("settings-tab");
-            let mut tab: SettingsTab = ui.memory(|m| m.data.get_temp(tab_id)).unwrap_or_default();
+            let avail = ui.available_width();
+            let col_w = avail.min(820.0);
+            let side = ((avail - col_w) * 0.5).max(0.0);
             ui.horizontal(|ui| {
-                for t in SettingsTab::ALL {
-                    ui.selectable_value(&mut tab, t, t.label());
+                if side > 0.5 {
+                    ui.add_space(side);
                 }
-            });
-            ui.memory_mut(|m| m.data.insert_temp(tab_id, tab));
-            ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Workspace Settings")
+                                        .color(theme::text())
+                                        .strong()
+                                        .size(20.0),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Providers, autonomous agent loop, subagent routing, MCP plugins, and appearance.",
+                                    )
+                                    .color(theme::dim())
+                                    .size(12.0),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::ui::ghost_button(ui, "✕  Back to chat")
+                                        .on_hover_text("Return to chat (Ctrl+,)")
+                                        .clicked()
+                                    {
+                                        action = Some(SettingsAction::Close);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        theme::stripes_height(ui, 160.0, 2.5);
+                        ui.add_space(10.0);
+
+                        // Ensure the universal selector always has a model id.
+                        if state.config.model_id.trim().is_empty() {
+                            state.config.model_id = "deepseek-flash".to_string();
+                        }
+                        let family = models::provider_for_model(&state.config.model_id);
+                        let provider_name =
+                            models::provider(family).map(|p| p.name).unwrap_or(family);
+                        if state.config.base_url.is_none() {
+                            state.config.base_url =
+                                harness_core::provider::base_url_for(&state.config.model_id);
+                        }
+
+                        let tab_id = egui::Id::new("settings-tab");
+                        let mut tab: SettingsTab =
+                            ui.memory(|m| m.data.get_temp(tab_id)).unwrap_or_default();
+                        let tab_items = SettingsTab::ALL.map(|t| (t, t.label()));
+                        crate::ui::segmented_tabs(ui, &mut tab, &tab_items);
+                        ui.memory_mut(|m| m.data.insert_temp(tab_id, tab));
+                        ui.add_space(10.0);
 
             if tab == SettingsTab::Model {
                 let configured_names: Vec<&str> = models::PROVIDERS
@@ -159,6 +188,13 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Configure providers & Coding / PAYG plans…").clicked() {
                         action = Some(SettingsAction::OpenModelFactory);
+                    }
+                    if ui
+                        .button("Kilo Code & 4-Account Free Pools…")
+                        .on_hover_text("Add up to 4+ account keys per provider with automatic daily-limit failover")
+                        .clicked()
+                    {
+                        action = Some(SettingsAction::OpenFreeProviders);
                     }
                     if ui.button("+ Add custom OpenAI-compatible provider…").clicked() {
                         action = Some(SettingsAction::OpenAddProvider);
@@ -622,11 +658,15 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                 });
             }
             if matches!(tab, SettingsTab::Model | SettingsTab::Agent | SettingsTab::Appearance) {
-                ui.add_space(8.0);
-                if ui.button("Save defaults").clicked() {
+                ui.add_space(12.0);
+                if crate::ui::primary_button(ui, "Save defaults", true).clicked() {
                     action = Some(SettingsAction::SaveConfig);
                 }
             }
+            ui.add_space(16.0);
+                    },
+                );
+            });
         });
 
     action

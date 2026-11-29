@@ -115,6 +115,17 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         model_strip: true,
     },
     ProviderDescriptor {
+        family: "cloudflare",
+        display_name: "Cloudflare Workers AI",
+        prefixes: &["cloudflare/", "cf/"],
+        bare_prefixes: &[],
+        api_key_env: &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"),
+        base_url_env: &["CLOUDFLARE_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
         family: "byteplus",
         display_name: "BytePlus ModelArk",
         prefixes: &["byteplus/"],
@@ -123,6 +134,28 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         transport: TransportClass::OpenAiCompatible,
         base_url: Some("https://ark.ap-southeast.bytepluses.com/api/v3"),
         base_url_env: &["ARK_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
+        family: "kilocode",
+        display_name: "Kilo Code",
+        prefixes: &["kilocode/"],
+        bare_prefixes: &["kilo-auto/"],
+        api_key_env: &["KILOCODE_API_KEY"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://api.kilocode.ai/api/openrouter"),
+        base_url_env: &["KILOCODE_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
+        family: "openrouter",
+        display_name: "OpenRouter",
+        prefixes: &["openrouter/"],
+        bare_prefixes: &[],
+        api_key_env: &["OPENROUTER_API_KEY"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://openrouter.ai/api/v1"),
+        base_url_env: &["OPENROUTER_BASE_URL"],
         model_strip: true,
     },
     // ── Native transports ──────────────────────────────────────────────────
@@ -326,17 +359,6 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         model_strip: true,
     },
     ProviderDescriptor {
-        family: "kilocode",
-        display_name: "Kilo Code",
-        prefixes: &["kilocode/"],
-        bare_prefixes: &[],
-        api_key_env: &["KILOCODE_API_KEY"],
-        transport: TransportClass::OpenAiCompatible,
-        base_url: Some("https://api.kilocode.ai/api/openrouter"),
-        base_url_env: &["KILOCODE_BASE_URL"],
-        model_strip: true,
-    },
-    ProviderDescriptor {
         family: "upstage",
         display_name: "Upstage",
         prefixes: &["upstage/"],
@@ -378,6 +400,17 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         transport: TransportClass::OpenAiCompatible,
         base_url: Some("https://api.studio.nebius.ai/v1"),
         base_url_env: &["NEBIUS_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
+        family: "meta",
+        display_name: "Meta AI (Llama API)",
+        prefixes: &["meta/"],
+        bare_prefixes: &[],
+        api_key_env: &["LLAMA_API_KEY", "META_API_KEY"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://api.llama.com/compat/v1"),
+        base_url_env: &["LLAMA_BASE_URL"],
         model_strip: true,
     },
     ProviderDescriptor {
@@ -433,17 +466,6 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         transport: TransportClass::OpenAiCompatible,
         base_url: Some("https://api.cohere.com/v2"),
         base_url_env: &["COHERE_BASE_URL"],
-        model_strip: true,
-    },
-    ProviderDescriptor {
-        family: "openrouter",
-        display_name: "OpenRouter",
-        prefixes: &["openrouter/"],
-        bare_prefixes: &[],
-        api_key_env: &["OPENROUTER_API_KEY"],
-        transport: TransportClass::OpenAiCompatible,
-        base_url: Some("https://openrouter.ai/api/v1"),
-        base_url_env: &["OPENROUTER_BASE_URL"],
         model_strip: true,
     },
     // ── Local backends ─────────────────────────────────────────────────────
@@ -547,12 +569,34 @@ pub fn api_env_for(model_id: &str) -> Option<&'static str> {
     descriptor_for(model_id)?.api_key_env.first().copied()
 }
 
+/// Ordered candidate API-key env var names for `model_id` (custom or built-in).
+pub fn api_envs_for_model(model_id: &str) -> Vec<String> {
+    if let Some(c) = custom_for_model(model_id) {
+        let env = c.api_key_env.trim();
+        return if env.is_empty() {
+            Vec::new()
+        } else {
+            vec![env.to_string()]
+        };
+    }
+    let Some(desc) = descriptor_for(model_id) else {
+        return Vec::new();
+    };
+    let lower = model_id.to_lowercase();
+    if desc.family == "opencode"
+        && (lower.starts_with("go-anthropic/") || lower.starts_with("opencode-go/"))
+    {
+        return vec!["OPENCODE_GO_API_KEY".into(), "OPENCODE_API_KEY".into()];
+    }
+    desc.api_key_env.iter().map(|s| (*s).to_string()).collect()
+}
+
 pub fn get_api_key_for_model(model_id: &str) -> Option<String> {
     if let Some(c) = custom_for_model(model_id) {
         if c.api_key_env.trim().is_empty() {
             return Some("custom".to_string());
         }
-        return crate::config::load_api_key_named(c.api_key_env.trim());
+        return crate::keypool::select_key_for_env(c.api_key_env.trim());
     }
     let desc = descriptor_for(model_id)?;
     let lower = model_id.to_lowercase();
@@ -560,14 +604,14 @@ pub fn get_api_key_for_model(model_id: &str) -> Option<String> {
         && (lower.starts_with("go-anthropic/") || lower.starts_with("opencode-go/"))
     {
         for env_name in ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"] {
-            if let Some(key) = crate::config::load_api_key_named(env_name) {
+            if let Some(key) = crate::keypool::select_key_for_env(env_name) {
                 return Some(key);
             }
         }
         return None;
     }
     for env_name in desc.api_key_env {
-        if let Some(key) = crate::config::load_api_key_named(env_name) {
+        if let Some(key) = crate::keypool::select_key_for_env(env_name) {
             return Some(key);
         }
     }
@@ -668,6 +712,10 @@ pub fn strip_routing_prefix(model_id: &str) -> &str {
     if let Some(rest) = model_id.strip_prefix("ollama:") {
         return rest;
     }
+    // Legacy `kilocode/auto` maps to Kilo's live free auto-router (`kilo-auto/free`).
+    if model == "kilocode/auto" {
+        return "kilo-auto/free";
+    }
     // OpenRouter meta-routers (`openrouter/free`, `openrouter/auto`) keep
     // their `openrouter/` namespace on the wire unless double-prefixed.
     if model.starts_with("openrouter/") {
@@ -698,7 +746,12 @@ mod tests {
     #[test]
     fn families_and_prefixes_route() {
         assert_eq!(provider_family("openrouter/anthropic/claude-3.5-sonnet"), "openrouter");
+        assert_eq!(provider_family("kilocode/kilo-auto/free"), "kilocode");
+        assert_eq!(provider_family("kilo-auto/free"), "kilocode");
+        assert_eq!(provider_family("kilocode/nvidia/nemotron-3.5-lightning:free"), "kilocode");
         assert_eq!(provider_family("fpt/DeepSeek-V4-Flash"), "fpt");
+        assert_eq!(provider_family("cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast"), "cloudflare");
+        assert_eq!(provider_family("cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast"), "cloudflare");
         assert_eq!(provider_family("byteplus/deepseek-v4-flash-ga-260731"), "byteplus");
         assert_eq!(provider_family("go-anthropic/claude-sonnet-5"), "opencode");
         assert_eq!(provider_family("zhipu-coding/glm-5.2"), "zhipu");
@@ -714,6 +767,9 @@ mod tests {
     #[test]
     fn wire_ids_lose_only_the_routing_prefix() {
         assert_eq!(strip_routing_prefix("openrouter/anthropic/claude-3.5-sonnet"), "anthropic/claude-3.5-sonnet");
+        assert_eq!(strip_routing_prefix("kilocode/kilo-auto/free"), "kilo-auto/free");
+        assert_eq!(strip_routing_prefix("kilocode/auto"), "kilo-auto/free");
+        assert_eq!(strip_routing_prefix("kilocode/nvidia/nemotron-3.5-lightning:free"), "nvidia/nemotron-3.5-lightning:free");
         assert_eq!(strip_routing_prefix("deepseek/deepseek-chat"), "deepseek-chat");
         assert_eq!(strip_routing_prefix("deepseek-flash"), "deepseek-flash");
         assert_eq!(strip_routing_prefix("fpt/DeepSeek-V4-Flash"), "DeepSeek-V4-Flash");

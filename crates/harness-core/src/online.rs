@@ -591,6 +591,7 @@ fn json_to_mcp_server(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
         args,
         env,
         enabled,
+        startup: Default::default(),
     })
 }
 

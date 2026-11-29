@@ -62,15 +62,15 @@ pub fn show(ui: &mut Ui, state: &mut BrowserState<'_>) -> Option<BrowserAction> 
     ui.add_space(4.0);
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(state.category.is_empty(), "All")
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        if crate::ui::clickable_pill(ui, "All", theme::text_secondary(), state.category.is_empty())
             .clicked()
         {
             state.category.clear();
         }
         for &cat in catalog::categories() {
             let selected = state.category == cat;
-            if ui.selectable_label(selected, cat).clicked() {
+            if crate::ui::clickable_pill(ui, cat, theme::text_secondary(), selected).clicked() {
                 *state.category = cat.to_string();
             }
         }

@@ -1,8 +1,10 @@
 //! Panels: conversation list, chat transcript, composer, settings.
 
 pub mod chat;
+pub mod editor;
 pub mod filetree;
 pub mod input;
+pub mod kanban;
 pub mod members;
 pub mod model_factory;
 pub mod palette;
@@ -10,6 +12,7 @@ pub mod plugin_browser;
 pub mod preview;
 pub mod settings;
 pub mod sidebar;
+pub mod terminal;
 
 use harness_core::agent::Approval;
 
@@ -30,29 +33,57 @@ pub fn row_button(
 ) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    if selected || response.hovered() {
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("row-hover"), response.hovered());
+    if selected || hover_t > 0.01 {
         let fill = if selected {
-            theme::accent().gamma_multiply(0.18)
+            theme::accent_soft()
         } else {
-            theme::bubble()
+            theme::card().gamma_multiply(hover_t)
         };
         ui.painter()
-            .rect_filled(rect, egui::Rounding::same(4.0), fill);
+            .rect_filled(rect, egui::Rounding::same(6.0), fill);
+        if selected {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.5, rect.top() + 5.0),
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 5.0),
+            );
+            ui.painter()
+                .rect_filled(bar, egui::Rounding::same(1.5), theme::accent());
+        } else {
+            ui.painter().rect_stroke(
+                rect,
+                egui::Rounding::same(6.0),
+                egui::Stroke::new(1.0_f32, theme::border_subtle().gamma_multiply(hover_t)),
+            );
+        }
     }
 
     let right_galley = if right.is_empty() {
         None
     } else {
-        Some(ui.painter().layout_no_wrap(
-            right.to_string(),
-            egui::FontId::proportional(11.0),
-            theme::dim(),
+        let right_color = if selected {
+            theme::accent()
+        } else if right == "+ Add" || right.contains("live") || right == "ready" {
+            theme::ok()
+        } else {
+            theme::dim()
+        };
+        Some((
+            ui.painter().layout_no_wrap(
+                right.to_string(),
+                egui::FontId::proportional(11.0),
+                right_color,
+            ),
+            right_color,
         ))
     };
     let right_width = right_galley
         .as_ref()
-        .map(|g| g.size().x + 10.0)
+        .map(|(g, _)| g.size().x + 24.0)
         .unwrap_or(0.0);
 
     let text_color = if selected {
@@ -60,27 +91,273 @@ pub fn row_button(
     } else {
         theme::text()
     };
+    let left_pad = if selected { 10.0 } else { 8.0 };
     let clip = egui::Rect::from_min_max(
-        rect.min + egui::vec2(6.0, 0.0),
-        egui::pos2(rect.right() - right_width, rect.bottom()),
+        rect.min + egui::vec2(left_pad, 0.0),
+        egui::pos2((rect.right() - right_width).max(rect.left() + left_pad), rect.bottom()),
     );
     ui.painter().with_clip_rect(clip).text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
+        rect.left_center() + egui::vec2(left_pad, 0.0),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(12.8),
         text_color,
     );
 
-    if let Some(galley) = right_galley {
-        let pos = egui::pos2(
-            rect.right() - 6.0 - galley.size().x,
-            rect.center().y - galley.size().y / 2.0,
+    if let Some((galley, right_color)) = right_galley {
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - 8.0 - galley.size().x - 8.0,
+                rect.center().y - galley.size().y * 0.5 - 2.0,
+            ),
+            egui::vec2(galley.size().x + 8.0, galley.size().y + 4.0),
         );
-        ui.painter().galley(pos, galley, theme::dim());
+        ui.painter().rect_filled(
+            pill_rect,
+            egui::Rounding::same(4.0),
+            theme::badge_fill(right_color),
+        );
+        let pos = egui::pos2(
+            pill_rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, right_color);
     }
 
     response
+}
+
+/// Non-interactive status badge pill with tinted background and hairline border.
+pub fn pill_badge(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
+    let pad = egui::vec2(7.0, 2.5);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + pad.x * 2.0, galley.size().y + pad.y * 2.0),
+        egui::Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(99.0), theme::badge_fill(color));
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(99.0),
+            egui::Stroke::new(1.0_f32, theme::badge_stroke(color)),
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+}
+
+/// Interactive status/filter pill with hover feedback.
+pub fn clickable_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: egui::Color32,
+    active: bool,
+) -> egui::Response {
+    let font = egui::FontId::proportional(11.5);
+    let fg = if active { theme::accent() } else { color };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let pad = egui::vec2(8.5, 3.5);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(22.0)),
+        egui::Sense::click(),
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let fill = if active {
+            theme::accent_soft()
+        } else if resp.hovered() {
+            theme::bubble()
+        } else {
+            theme::badge_fill(color)
+        };
+        let stroke = if active || resp.hovered() {
+            theme::badge_stroke(theme::accent())
+        } else {
+            theme::border_subtle()
+        };
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(99.0), fill);
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(99.0),
+            egui::Stroke::new(1.0_f32, stroke),
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+/// Quiet borderless action button that illuminates smoothly on hover.
+pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ghost_button_alpha(ui, label, 1.0)
+}
+
+/// Quiet action button with adjustable idle/hover visibility alpha (for hover-reveal rows).
+pub fn ghost_button_alpha(ui: &mut egui::Ui, label: &str, alpha: f32) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), theme::text_secondary());
+    let pad = egui::vec2(8.0, 4.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + pad.x * 2.0, 24.0_f32.max(galley.size().y + pad.y * 2.0)),
+        egui::Sense::click(),
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool(resp.id.with("ghost-hover"), resp.hovered());
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                rect,
+                egui::Rounding::same(6.0),
+                theme::card().gamma_multiply(hover_t * alpha),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                egui::Rounding::same(6.0),
+                egui::Stroke::new(1.0_f32, theme::border_subtle().gamma_multiply(hover_t * alpha)),
+            );
+        }
+        let base_fg = if resp.hovered() {
+            theme::text()
+        } else {
+            theme::text_secondary()
+        };
+        let fg = base_fg.gamma_multiply((alpha + hover_t * (1.0 - alpha)).clamp(0.0, 1.0));
+        let painted = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - painted.size().x * 0.5,
+                rect.center().y - painted.size().y * 0.5,
+            ),
+            painted,
+            fg,
+        );
+    }
+    resp
+}
+
+/// Primary accent button with crisp fill when active, quiet surface when disabled-looking.
+pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled_look: bool) -> egui::Response {
+    let (fill, fg, stroke) = if enabled_look {
+        (theme::accent(), theme::on_accent(), egui::Stroke::NONE)
+    } else {
+        (
+            theme::card(),
+            theme::dim(),
+            egui::Stroke::new(1.0_f32, theme::border_subtle()),
+        )
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).color(fg).strong().size(12.5))
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(7.0))
+        .min_size(egui::vec2(68.0, 26.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Segmented tab switcher (inset track with elevated active segment, concentric radii).
+pub fn segmented_tabs<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    items: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::none()
+        .fill(theme::field())
+        .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+        .rounding(egui::Rounding::same(7.0))
+        .inner_margin(egui::Margin::same(2.5))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(|ui| {
+                for &(val, label) in items {
+                    let active = *current == val;
+                    let font = egui::FontId::proportional(12.0);
+                    let fg = if active {
+                        theme::text()
+                    } else {
+                        theme::dim()
+                    };
+                    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(galley.size().x + 16.0, 23.0),
+                        egui::Sense::click(),
+                    );
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui.is_rect_visible(rect) {
+                        if active {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(5.0),
+                                theme::card(),
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                egui::Rounding::same(5.0),
+                                egui::Stroke::new(1.0_f32, theme::border_strong()),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(5.0),
+                                theme::card().gamma_multiply(0.5),
+                            );
+                        }
+                        let text_col = if active {
+                            theme::accent()
+                        } else if resp.hovered() {
+                            theme::text()
+                        } else {
+                            theme::dim()
+                        };
+                        let g = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            egui::FontId::proportional(12.0),
+                            text_col,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.center().x - g.size().x * 0.5,
+                                rect.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            text_col,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Consistent elevated card container with hairline border and symmetric padding.
+pub fn section_card<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::none()
+        .fill(theme::card())
+        .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, add_contents)
 }
 
 fn combo_trigger_button(
@@ -447,6 +724,7 @@ pub struct TextEditSpec<'a> {
     width: Option<f32>,
     rows: usize,
     password: bool,
+    frame: bool,
 }
 
 impl<'a> TextEditSpec<'a> {
@@ -457,6 +735,7 @@ impl<'a> TextEditSpec<'a> {
             width: None,
             rows: 3,
             password: false,
+            frame: true,
         }
     }
 
@@ -484,6 +763,11 @@ impl<'a> TextEditSpec<'a> {
 
     pub fn password(mut self, password: bool) -> Self {
         self.password = password;
+        self
+    }
+
+    pub fn frame(mut self, frame: bool) -> Self {
+        self.frame = frame;
         self
     }
 }
@@ -516,6 +800,7 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
     if spec.password {
         edit = edit.password(true);
     }
+    edit = edit.frame(spec.frame);
 
     let output = edit.show(ui);
     let response = output.response;
@@ -537,27 +822,32 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
 
     let mut action = None;
     response.context_menu(|ui| {
+        ui.set_min_width(172.0);
         let has_selection = selection_range(&state).is_some();
+        let has_text = !text.is_empty();
         if ui
-            .add_enabled(has_selection, egui::Button::new("Cut"))
+            .add_enabled(has_selection, context_menu_button("Cut", "Ctrl+X"))
             .clicked()
         {
             action = Some(MenuAction::Cut);
             ui.close_menu();
         }
         if ui
-            .add_enabled(has_selection, egui::Button::new("Copy"))
+            .add_enabled(has_selection || has_text, context_menu_button("Copy", "Ctrl+C"))
             .clicked()
         {
             action = Some(MenuAction::Copy);
             ui.close_menu();
         }
-        if ui.button("Paste").clicked() {
+        if ui.add(context_menu_button("Paste", "Ctrl+V")).clicked() {
             action = Some(MenuAction::Paste);
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Select all").clicked() {
+        if ui
+            .add_enabled(has_text, context_menu_button("Select all", "Ctrl+A"))
+            .clicked()
+        {
             action = Some(MenuAction::SelectAll);
             ui.close_menu();
         }
@@ -566,13 +856,16 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
     if let Some(action) = action {
         match action {
             MenuAction::Copy => {
-                if let Some((a, b)) = selection_range(&state) {
-                    ui.ctx().copy_text(slice_chars(text, a, b));
-                }
+                let to_copy = if let Some((a, b)) = selection_range(&state) {
+                    slice_chars(text, a, b)
+                } else {
+                    text.clone()
+                };
+                copy_text_reliable(ui.ctx(), &to_copy);
             }
             MenuAction::Cut => {
                 if let Some((a, b)) = selection_range(&state) {
-                    ui.ctx().copy_text(slice_chars(text, a, b));
+                    copy_text_reliable(ui.ctx(), &slice_chars(text, a, b));
                     let (ba, bb) = (byte_index(text, a), byte_index(text, b));
                     text.replace_range(ba..bb, "");
                     set_cursor(&mut state, a);
@@ -643,6 +936,44 @@ fn insert_text(
     let (ba, bb) = (byte_index(text, a), byte_index(text, b));
     text.replace_range(ba..bb, insert);
     set_cursor(state, a + insert.chars().count());
+}
+
+fn context_menu_button(label: &str, shortcut: &str) -> egui::Button<'static> {
+    let text = format!("{label:<14}{shortcut}");
+    egui::Button::new(egui::RichText::new(text).size(12.5))
+        .min_size(egui::vec2(156.0, 24.0))
+}
+
+/// Write text to the system clipboard reliably across Wayland, X11, and egui.
+pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
+    ctx.copy_text(text.to_string());
+    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        if clipboard.set_text(text.to_string()).is_ok() {
+            return;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        for (cmd, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
 }
 
 /// Read the system clipboard. arboard is the cross-platform path; the Linux

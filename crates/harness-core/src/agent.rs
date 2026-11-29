@@ -30,6 +30,150 @@ const LOCAL_MAX_TOOLS: usize = 48;
 const MAX_SUBAGENT_DEPTH: usize = 1;
 const MAX_SUBAGENT_ROUNDS: usize = 14;
 const SUBAGENT_TIMEOUT_SECS: u64 = 180;
+const MAX_REPETITION_RETRIES: usize = 2;
+const MAX_UNPARSED_NUDGES: usize = 3;
+
+const REPETITION_CORRECTION: &str =
+    "Your previous reply collapsed into a repetition loop and was cut off. \
+     Do not narrate or repeat yourself. Call the tool you need through the normal \
+     tool-calling interface right now, or give a single concise answer.";
+
+const UNPARSED_TOOLCALL_CORRECTION: &str =
+    "Your reply contained a tool call written as text (e.g. \"<tool_call>…\" or \"**Tool call:**\"). \
+     Written that way it does NOT run — nothing happened. Do not put tool calls in the message body. \
+     Invoke the tool through the normal function/tool-calling interface so it actually executes, and \
+     retry the action now.";
+
+/// Detects degenerate periodic repetition in streamed assistant text so collapsed
+/// models are cut off early rather than burning their full output budget.
+struct RepetitionGuard {
+    max_unit: usize,
+    min_reps: usize,
+    min_run_chars: usize,
+    scan_every: usize,
+    keep: usize,
+    tail: String,
+    since_scan: usize,
+    tripped: bool,
+}
+
+impl RepetitionGuard {
+    fn new() -> Self {
+        let max_unit = 600;
+        let min_reps = 6;
+        let min_run_chars = 600;
+        let scan_every = 250;
+        let keep = (max_unit * (min_reps + 2)).max(min_run_chars * 2);
+        Self {
+            max_unit,
+            min_reps,
+            min_run_chars,
+            scan_every,
+            keep,
+            tail: String::new(),
+            since_scan: 0,
+            tripped: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> bool {
+        if self.tripped || chunk.is_empty() {
+            return self.tripped;
+        }
+        self.tail.push_str(chunk);
+        if self.tail.len() > self.keep {
+            let mut cut = self.tail.len() - self.keep;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
+        }
+        self.since_scan += chunk.len();
+        if self.since_scan < self.scan_every {
+            return false;
+        }
+        self.since_scan = 0;
+
+        let bytes = self.tail.as_bytes();
+        let anchor_len = 12usize;
+        if bytes.len() < self.min_run_chars || bytes.len() < anchor_len * 2 {
+            return false;
+        }
+        let anchor = &bytes[bytes.len() - anchor_len..];
+        let mut search_end = bytes.len() - anchor_len;
+        for _ in 0..4 {
+            let Some(rel) = bytes[..search_end]
+                .windows(anchor_len)
+                .rposition(|w| w == anchor)
+            else {
+                break;
+            };
+            let p = (bytes.len() - anchor_len) - rel;
+            if p >= 1 && p <= self.max_unit && p * self.min_reps <= bytes.len() {
+                let unit = &bytes[bytes.len() - p..];
+                let mut reps = 1usize;
+                let mut end = bytes.len() - p;
+                while end >= p && &bytes[end - p..end] == unit {
+                    reps += 1;
+                    end -= p;
+                }
+                if reps >= self.min_reps && reps * p >= self.min_run_chars {
+                    self.tripped = true;
+                    return true;
+                }
+            }
+            if rel == 0 {
+                break;
+            }
+            search_end = rel;
+        }
+        false
+    }
+}
+
+/// True when a model leaked tool-call syntax into plain prose instead of using
+/// the structured function-calling interface.
+fn looks_like_unparsed_tool_call(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<tool_call>")
+        || lower.contains("</tool_call>")
+        || lower.contains("<tool_call ")
+        || lower.contains("<|python_tag|>")
+        || lower.contains("<|tool\u{2581}calls\u{2581}begin|>")
+    {
+        return true;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let t_low = trimmed.to_ascii_lowercase();
+        if t_low.starts_with("[tool_calls]") || t_low.starts_with("[tool_call]") {
+            return true;
+        }
+        if let Some(rest) = t_low.strip_prefix("**tool call:**") {
+            if rest.trim_start().starts_with('`') {
+                return true;
+            }
+        }
+    }
+    // `<|...tool...call...|>` special token leaks
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find("<|") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("|>") {
+            let inner = &after[..end];
+            if inner.len() <= 80 && inner.contains("tool") && inner.contains("call") {
+                return true;
+            }
+            rest = &after[end + 2..];
+        } else {
+            break;
+        }
+    }
+    false
+}
 
 /// One structured step published by the AGY-style loop checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +207,28 @@ pub enum Approval {
     Reject,
 }
 
+/// Live execution state of a delegated `spawn_subagent` worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Live telemetry snapshot emitted by `spawn_subagent` so the UI Kanban board
+/// can visualize who is doing what in real time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentProgress {
+    pub call_id: String,
+    pub role: String,
+    pub model: String,
+    pub task: String,
+    pub state: SubagentState,
+    pub tools: usize,
+    pub last_tool: String,
+    pub preview: String,
+}
+
 /// Events the loop emits for the UI to render.
 #[derive(Debug)]
 pub enum LoopEvent {
@@ -86,6 +252,10 @@ pub enum LoopEvent {
     },
     /// Updated execution checklist from `update_steps`.
     StepsUpdated(Vec<AgentStep>),
+    /// Live state update from a spawned subagent (`spawn_subagent`).
+    Subagent(SubagentProgress),
+    /// Emitted when an exhausted/rate-limited API key rotates to the next account key.
+    KeyRotated(String),
     /// One full assistant turn is complete (message appended to history).
     TurnComplete(Message),
     /// The whole loop is done; no more events will arrive.
@@ -454,6 +624,8 @@ pub async fn run(input: LoopInput, events: mpsc::Sender<LoopEvent>) -> Result<()
     let local_model = is_local_model(opts.model_name.as_deref());
 
     let mut round: usize = 0;
+    let mut rep_retries: usize = 0;
+    let mut unparsed_nudges: usize = 0;
     loop {
         if sub_depth > 0 && round >= MAX_SUBAGENT_ROUNDS {
             let final_note = "Subagent round limit reached; returning collected findings.".to_string();
@@ -471,15 +643,21 @@ pub async fn run(input: LoopInput, events: mpsc::Sender<LoopEvent>) -> Result<()
         // Reasoning and session timestamps are ours; never echo them back.
         let wire: Vec<Message> = history.iter().map(Message::to_api).collect();
 
-        let (answer, reasoning, calls, finish_reason) =
-            stream_round_with_retry(&http, &api_key, &wire, &opts, &events).await?;
+        let StreamRoundOutcome {
+            answer,
+            reasoning,
+            calls,
+            finish_reason,
+            repetition_tripped,
+        } = stream_round_with_retry(&http, &api_key, &wire, &opts, &events).await?;
 
-        let wants_tools = finish_reason.as_deref() == Some("tool_calls") || !calls.is_empty();
+        let wants_tools =
+            !repetition_tripped && (finish_reason.as_deref() == Some("tool_calls") || !calls.is_empty());
 
         // Never treat an empty `round == 0` reply as silent completion; surface
         // a clear error instead so the UI does not falsely say "Task completed."
         let mut final_answer = answer;
-        if !wants_tools && final_answer.trim().is_empty() {
+        if !wants_tools && !repetition_tripped && final_answer.trim().is_empty() {
             if !reasoning.trim().is_empty() {
                 final_answer = reasoning.clone();
                 let _ = events.send(LoopEvent::Content(final_answer.clone())).await;
@@ -494,6 +672,62 @@ pub async fn run(input: LoopInput, events: mpsc::Sender<LoopEvent>) -> Result<()
                 let _ = events.send(LoopEvent::Failed(err.to_string())).await;
                 return Err(err);
             }
+        }
+
+        if repetition_tripped {
+            if rep_retries < MAX_REPETITION_RETRIES {
+                rep_retries += 1;
+                let partial = Message {
+                    role: "assistant".into(),
+                    content: format!("{final_answer}\n\n[Aura: cut off repetition loop — retrying ({rep_retries}/{MAX_REPETITION_RETRIES}).]"),
+                    images: Vec::new(),
+                    reasoning_content: reasoning,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    ts: Some(chrono::Utc::now()),
+                };
+                let for_history = Message {
+                    reasoning_content: String::new(),
+                    ..partial.clone()
+                };
+                history.push(for_history);
+                let _ = events.send(LoopEvent::TurnComplete(partial)).await;
+                history.push(Message::user(REPETITION_CORRECTION));
+                round += 1;
+                continue;
+            }
+            let err = Error::Api {
+                status: 0,
+                message: "model collapsed into a repetition loop across retries".into(),
+            };
+            let _ = events.send(LoopEvent::Failed(err.to_string())).await;
+            return Err(err);
+        }
+
+        let unparsed = !wants_tools && looks_like_unparsed_tool_call(&final_answer);
+        if unparsed && unparsed_nudges < MAX_UNPARSED_NUDGES {
+            unparsed_nudges += 1;
+            let partial = Message {
+                role: "assistant".into(),
+                content: final_answer,
+                images: Vec::new(),
+                reasoning_content: reasoning,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                ts: Some(chrono::Utc::now()),
+            };
+            let for_history = Message {
+                reasoning_content: String::new(),
+                ..partial.clone()
+            };
+            history.push(for_history);
+            let _ = events.send(LoopEvent::TurnComplete(partial)).await;
+            history.push(Message::user(UNPARSED_TOOLCALL_CORRECTION));
+            round += 1;
+            continue;
+        }
+        if unparsed {
+            final_answer.push_str("\n\n[Aura: unverified — a tool call was written as text and did not run.]");
         }
 
         // Reasoning is display-only: the API rejects it echoed back, so the
@@ -542,6 +776,7 @@ pub async fn run(input: LoopInput, events: mpsc::Sender<LoopEvent>) -> Result<()
             registry: registry.clone(),
             mcp: Arc::clone(&mcp),
             subagent: subagent.clone(),
+            events: events.clone(),
         };
 
         let mut i = 0;
@@ -590,6 +825,7 @@ struct SubagentExecCtx {
     registry: ToolRegistry,
     mcp: Arc<Mutex<BTreeMap<String, McpConnection>>>,
     subagent: Option<SubagentConfig>,
+    events: mpsc::Sender<LoopEvent>,
 }
 
 fn is_retryable_stream_error(err: &Error) -> bool {
@@ -605,65 +841,176 @@ fn is_retryable_stream_error(err: &Error) -> bool {
         || s.contains("temporarily")
 }
 
+struct StreamRoundOutcome {
+    answer: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    finish_reason: Option<String>,
+    repetition_tripped: bool,
+}
+
 async fn stream_round_with_retry(
     http: &reqwest::Client,
     api_key: &str,
     wire: &[Message],
     opts: &ChatOptions,
     events: &mpsc::Sender<LoopEvent>,
-) -> Result<(String, String, Vec<ToolCall>, Option<String>)> {
+) -> Result<StreamRoundOutcome> {
+    let (pool_env, candidates) =
+        crate::keypool::ordered_candidates_for_model(opts.model_name.as_deref(), api_key);
+    let total_candidates = candidates.len().max(1);
     let backoffs_ms = [700u64, 1500u64];
-    for attempt in 0..=backoffs_ms.len() {
-        let mut stream = stream_chat(http.clone(), api_key, wire.to_vec(), opts.clone());
-        let mut answer = String::new();
-        let mut reasoning = String::new();
-        let mut pending = PendingCalls::default();
-        let mut finish_reason: Option<String> = None;
-        let mut stream_err: Option<Error> = None;
 
-        while let Some(item) = stream.recv().await {
-            match item {
-                Ok(event) => match &event {
-                    StreamEvent::Reasoning(r) => {
-                        reasoning.push_str(r);
-                        if events.send(LoopEvent::Reasoning(r.clone())).await.is_err() {
-                            return Ok((answer, reasoning, Vec::new(), finish_reason));
+    for (key_idx, (candidate_env, _slot_label, candidate_key)) in candidates.iter().enumerate() {
+        let mut active_opts = opts.clone();
+        if opts
+            .model_name
+            .as_deref()
+            .is_some_and(|m| crate::provider::provider_family(m) == "xiaomi")
+        {
+            active_opts.base_url = Some(if candidate_key.starts_with("tp-") {
+                "https://token-plan-sgp.xiaomimimo.com/v1".to_string()
+            } else {
+                "https://api.xiaomimimo.com/v1".to_string()
+            });
+        }
+
+        for attempt in 0..=backoffs_ms.len() {
+            let mut stream = stream_chat(
+                http.clone(),
+                candidate_key,
+                wire.to_vec(),
+                active_opts.clone(),
+            );
+            let mut answer = String::new();
+            let mut reasoning = String::new();
+            let mut pending = PendingCalls::default();
+            let mut finish_reason: Option<String> = None;
+            let mut stream_err: Option<Error> = None;
+            let mut rep_guard = RepetitionGuard::new();
+            let mut repetition_tripped = false;
+
+            while let Some(item) = stream.recv().await {
+                match item {
+                    Ok(event) => match &event {
+                        StreamEvent::Reasoning(r) => {
+                            reasoning.push_str(r);
+                            if events.send(LoopEvent::Reasoning(r.clone())).await.is_err() {
+                                return Ok(StreamRoundOutcome {
+                                    answer,
+                                    reasoning,
+                                    calls: Vec::new(),
+                                    finish_reason,
+                                    repetition_tripped: false,
+                                });
+                            }
                         }
-                    }
-                    StreamEvent::Content(c) => {
-                        answer.push_str(c);
-                        if events.send(LoopEvent::Content(c.clone())).await.is_err() {
-                            return Ok((answer, reasoning, Vec::new(), finish_reason));
+                        StreamEvent::Content(c) => {
+                            answer.push_str(c);
+                            if events.send(LoopEvent::Content(c.clone())).await.is_err() {
+                                return Ok(StreamRoundOutcome {
+                                    answer,
+                                    reasoning,
+                                    calls: Vec::new(),
+                                    finish_reason,
+                                    repetition_tripped: false,
+                                });
+                            }
+                            if rep_guard.push(c) {
+                                repetition_tripped = true;
+                                break;
+                            }
                         }
+                        StreamEvent::ToolCallStart { .. }
+                        | StreamEvent::ToolCallArgs { .. }
+                        | StreamEvent::ToolCallSignature { .. } => {
+                            pending.apply(&event);
+                        }
+                        StreamEvent::Done { finish_reason: fr, .. } => {
+                            finish_reason = fr.clone();
+                        }
+                    },
+                    Err(e) => {
+                        stream_err = Some(e);
+                        break;
                     }
-                    StreamEvent::ToolCallStart { .. }
-                    | StreamEvent::ToolCallArgs { .. }
-                    | StreamEvent::ToolCallSignature { .. } => {
-                        pending.apply(&event);
-                    }
-                    StreamEvent::Done { finish_reason: fr, .. } => {
-                        finish_reason = fr.clone();
-                    }
-                },
-                Err(e) => {
-                    stream_err = Some(e);
-                    break;
                 }
             }
-        }
 
-        if let Some(e) = stream_err {
-            let nothing_emitted =
-                answer.is_empty() && reasoning.is_empty() && pending.by_index.is_empty();
-            if nothing_emitted && attempt < backoffs_ms.len() && is_retryable_stream_error(&e) {
-                tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt])).await;
-                continue;
+            if let Some(e) = stream_err {
+                let nothing_emitted =
+                    answer.is_empty() && reasoning.is_empty() && pending.by_index.is_empty();
+                let mut daily_exhausted = false;
+
+                if nothing_emitted {
+                    let target_env = if !candidate_env.trim().is_empty() {
+                        Some(candidate_env.as_str())
+                    } else {
+                        pool_env.as_deref()
+                    };
+                    if let (Some(env_name), Error::Api { status, ref message }) = (target_env, &e)
+                    {
+                        daily_exhausted = crate::keypool::is_daily_exhaustion(*status, message);
+                        if let Some(notice) = crate::keypool::report_key_failure(
+                            env_name,
+                            candidate_key,
+                            *status,
+                            message,
+                        ) {
+                            let line = notice.summary_line();
+                            let _ = events.send(LoopEvent::KeyRotated(line)).await;
+                            if key_idx + 1 < total_candidates {
+                                // Immediately fail over to the next account key in the pool.
+                                break;
+                            }
+                        }
+                    }
+
+                    if !daily_exhausted
+                        && attempt < backoffs_ms.len()
+                        && is_retryable_stream_error(&e)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
+                            .await;
+                        continue;
+                    }
+                }
+
+                let final_err = if total_candidates > 1 {
+                    let env_label = if !candidate_env.trim().is_empty() {
+                        Some(candidate_env.as_str())
+                    } else {
+                        pool_env.as_deref()
+                    };
+                    if let Some(env_name) = env_label {
+                        Error::Api {
+                            status: match &e {
+                                Error::Api { status, .. } => *status,
+                                _ => 0,
+                            },
+                            message: format!(
+                                "{e} [tried {}/{total_candidates} keys in {env_name} pool]",
+                                key_idx + 1
+                            ),
+                        }
+                    } else {
+                        e
+                    }
+                } else {
+                    e
+                };
+                let _ = events.send(LoopEvent::Failed(final_err.to_string())).await;
+                return Err(final_err);
             }
-            let _ = events.send(LoopEvent::Failed(e.to_string())).await;
-            return Err(e);
-        }
 
-        return Ok((answer, reasoning, pending.into_sorted(), finish_reason));
+            return Ok(StreamRoundOutcome {
+                answer,
+                reasoning,
+                calls: pending.into_sorted(),
+                finish_reason,
+                repetition_tripped,
+            });
+        }
     }
     unreachable!()
 }
@@ -706,7 +1053,7 @@ async fn execute_non_gated(
         return (outcome, Some(steps));
     }
     if name == BuiltinTool::SpawnSubagent.name() {
-        let outcome = run_subagent(&call.function.arguments, sub_ctx).await;
+        let outcome = run_subagent(&call.id, &call.function.arguments, sub_ctx).await;
         return (outcome, None);
     }
     let res = match registry.get(name) {
@@ -745,7 +1092,7 @@ fn parse_steps(arguments: &str) -> Vec<AgentStep> {
         .collect()
 }
 
-async fn run_subagent(arguments: &str, ctx: &SubagentExecCtx) -> Result<String> {
+async fn run_subagent(call_id: &str, arguments: &str, ctx: &SubagentExecCtx) -> Result<String> {
     let args: serde_json::Value =
         serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
     let task = args
@@ -862,6 +1209,18 @@ async fn run_subagent(arguments: &str, ctx: &SubagentExecCtx) -> Result<String> 
         }),
     };
 
+    let mut progress = SubagentProgress {
+        call_id: call_id.to_string(),
+        role: role_name.to_string(),
+        model: model_label.clone(),
+        task: task.to_string(),
+        state: SubagentState::Running,
+        tools: 0,
+        last_tool: String::new(),
+        preview: String::new(),
+    };
+    let _ = ctx.events.send(LoopEvent::Subagent(progress.clone())).await;
+
     let (tx, mut rx) = mpsc::channel(128);
     let handle = tokio::spawn(run_subagent_boxed(child_input, tx));
 
@@ -870,7 +1229,19 @@ async fn run_subagent(arguments: &str, ctx: &SubagentExecCtx) -> Result<String> 
     let collect = async {
         while let Some(ev) = rx.recv().await {
             match ev {
-                LoopEvent::Content(c) => out.push_str(&c),
+                LoopEvent::Content(c) => {
+                    out.push_str(&c);
+                    progress.preview = truncate_for_display(out.trim(), 600);
+                    let _ = ctx.events.send(LoopEvent::Subagent(progress.clone())).await;
+                }
+                LoopEvent::ToolRequested { summary, .. } => {
+                    progress.tools += 1;
+                    progress.last_tool = truncate_for_display(&summary, 120);
+                    let _ = ctx.events.send(LoopEvent::Subagent(progress.clone())).await;
+                }
+                LoopEvent::KeyRotated(msg) => {
+                    let _ = ctx.events.send(LoopEvent::KeyRotated(msg)).await;
+                }
                 LoopEvent::Finished { rounds } => {
                     rounds_used = rounds;
                     break;
@@ -883,21 +1254,41 @@ async fn run_subagent(arguments: &str, ctx: &SubagentExecCtx) -> Result<String> 
         }
         Ok(())
     };
-    if tokio::time::timeout(
+    match tokio::time::timeout(
         std::time::Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
         collect,
     )
     .await
-    .is_err()
     {
-        handle.abort();
-        return Err(Error::Invalid(format!(
-            "subagent ({model_label}) timed out after {SUBAGENT_TIMEOUT_SECS}s"
-        )));
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            handle.abort();
+            progress.state = SubagentState::Failed;
+            progress.preview = err.to_string();
+            let _ = ctx.events.send(LoopEvent::Subagent(progress)).await;
+            return Err(err);
+        }
+        Err(_) => {
+            handle.abort();
+            progress.state = SubagentState::Failed;
+            progress.preview = format!("Timed out after {SUBAGENT_TIMEOUT_SECS}s");
+            let _ = ctx.events.send(LoopEvent::Subagent(progress)).await;
+            return Err(Error::Invalid(format!(
+                "subagent ({model_label}) timed out after {SUBAGENT_TIMEOUT_SECS}s"
+            )));
+        }
     }
     let _ = handle.await;
 
     let body = out.trim();
+    progress.state = SubagentState::Done;
+    progress.preview = if body.is_empty() {
+        format!("Finished in {rounds_used} rounds")
+    } else {
+        truncate_for_display(body, 2000)
+    };
+    let _ = ctx.events.send(LoopEvent::Subagent(progress)).await;
+
     if body.is_empty() {
         Ok(format!("[subagent {role_name} on {model_label} finished in {rounds_used} rounds with no text]"))
     } else {
@@ -1293,5 +1684,32 @@ mod tests {
         assert!(local_tools.iter().any(|t| t.name == "shell"));
         assert!(local_tools.iter().any(|t| t.name == "mcp_mnemai_recall"));
         assert_eq!(select_tools_for_model(defs, Some("deepseek-flash")).len(), 82);
+    }
+
+    #[test]
+    fn repetition_guard_and_unparsed_tool_call_catch_failures() {
+        let mut g = RepetitionGuard::new();
+        assert!(!g.push("Normal introductory response about the codebase. "));
+        let mut tripped = false;
+        for _ in 0..30 {
+            if g.push("Now checking filesystem directly. ") {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "expected repeated filler phrase to trip guard");
+
+        assert!(looks_like_unparsed_tool_call(
+            "<tool_call>\n{\"name\":\"read_file\"}\n</tool_call>"
+        ));
+        assert!(looks_like_unparsed_tool_call(
+            "<|toolcallstart|>[runshell(command='ls')]<|toolcall_end|>"
+        ));
+        assert!(looks_like_unparsed_tool_call(
+            "**Tool call:** `list_dir`\n```\n{}\n```"
+        ));
+        assert!(!looks_like_unparsed_tool_call(
+            "I updated `src/main.rs` and ran the tests."
+        ));
     }
 }

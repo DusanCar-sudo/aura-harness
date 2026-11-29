@@ -8,6 +8,7 @@ mod engine_bridge;
 mod layout;
 mod markdown;
 mod preview;
+mod terminal;
 mod theme;
 mod ui;
 
@@ -86,6 +87,7 @@ pub(crate) struct App {
 
     pub(crate) live: LiveTurn,
     pub(crate) live_steps: Vec<harness_core::agent::AgentStep>,
+    pub(crate) chat_subagents: Vec<harness_core::agent::SubagentProgress>,
     pub(crate) cards: Vec<ToolCard>,
     pub(crate) busy: bool,
     pub(crate) events: Option<tokio::sync::mpsc::Receiver<LoopEvent>>,
@@ -132,11 +134,16 @@ pub(crate) struct App {
     pub(crate) right_tab: RightTab,
     /// The Members crew: parallel agent loops over one task.
     pub(crate) swarm: ui::members::Swarm,
+    /// Graphical 4-lane Kanban popup window state.
+    pub(crate) kanban: ui::kanban::KanbanState,
     /// The task typed in the Members panel. Kept out of the composer so a
     /// crew run never competes with an open chat.
     pub(crate) crew_task: String,
     pub(crate) file_tree: ui::filetree::FileTreeState,
     pub(crate) preview: ui::preview::PreviewState,
+    pub(crate) workspace_mode: ui::editor::WorkspaceMode,
+    pub(crate) editor: ui::editor::EditorState,
+    pub(crate) terminal: terminal::TerminalManager,
     pub(crate) catalog_query: String,
     pub(crate) catalog_category: String,
     /// Launch line typed in the browser's manual field.
@@ -192,6 +199,7 @@ impl App {
             "members" => RightTab::Members,
             _ => RightTab::Files,
         };
+        theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, config.theme);
         let plugins = config::with_chrome_plugin(config::with_default_plugins(
             Plugins::load().unwrap_or_default(),
@@ -235,6 +243,7 @@ impl App {
             speaking: false,
             live: LiveTurn::default(),
             live_steps: Vec::new(),
+            chat_subagents: Vec::new(),
             cards: Vec::new(),
             busy: false,
             events: None,
@@ -272,6 +281,10 @@ impl App {
             right_panel: true,
             right_tab,
             swarm: ui::members::Swarm::new(),
+            kanban: ui::kanban::KanbanState {
+                open: std::env::var("AURA_HARNESS_OPEN_KANBAN").is_ok_and(|v| v == "1"),
+                ..Default::default()
+            },
             crew_task: String::new(),
             file_tree: ui::filetree::FileTreeState::new(if project_root.is_empty() {
                 std::path::PathBuf::from(".")
@@ -280,6 +293,9 @@ impl App {
             })
             .with_hidden(show_hidden),
             preview: ui::preview::PreviewState::new(),
+            workspace_mode: ui::editor::WorkspaceMode::default(),
+            editor: ui::editor::EditorState::default(),
+            terminal: terminal::TerminalManager::default(),
             catalog_query: String::new(),
             catalog_category: String::new(),
             browser_line: String::new(),
@@ -302,7 +318,119 @@ impl App {
         app.boot_mcp();
         app.boot_directory();
         app.fetch_all_ready_models(true);
+        if let Ok(mode) = std::env::var("AURA_HARNESS_OPEN_MODEL_FACTORY") {
+            let m = mode.trim();
+            if m.eq_ignore_ascii_case("free") || m.eq_ignore_ascii_case("kilocode") {
+                app.model_factory
+                    .open_free_pools(&app.config.custom_providers);
+                app.start_model_fetch("kilocode");
+            } else if m == "1" {
+                app.open_model_factory();
+            }
+        }
+        if let Ok(ide) = std::env::var("AURA_HARNESS_OPEN_IDE") {
+            let v = ide.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "split" | "code" | "true") {
+                app.view = View::Chat;
+                app.workspace_mode = if v == "code" {
+                    ui::editor::WorkspaceMode::Code
+                } else {
+                    ui::editor::WorkspaceMode::Split
+                };
+                let cwd = app.workspace_dir();
+                let candidates = [
+                    cwd.join("Cargo.toml"),
+                    cwd.join("crates/harness-app/src/main.rs"),
+                ];
+                let mut opened_any = false;
+                for c in candidates {
+                    if c.is_file() && app.editor.open_file(&c).is_ok() {
+                        opened_any = true;
+                    }
+                }
+                if !opened_any {
+                    app.editor.new_untitled();
+                }
+                app.terminal.open = true;
+                app.terminal.ensure_tab(&cwd);
+            }
+        }
         app
+    }
+
+    pub(crate) fn workspace_dir(&self) -> std::path::PathBuf {
+        let root = &self.file_tree.root;
+        if root.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            root.canonicalize().unwrap_or_else(|_| root.clone())
+        }
+    }
+
+    /// Open a file into the code editor via the app's tokio runtime (`AsyncFileDialog`).
+    pub(crate) fn editor_open_dialog(&mut self) {
+        let dir = self.workspace_dir();
+        let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.rt.block_on(async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Open file in Aura Code Editor")
+                    .set_directory(&dir)
+                    .pick_file()
+                    .await
+            })
+        }));
+        match picked {
+            Ok(Some(handle)) => {
+                let p = handle.path().to_path_buf();
+                if let Err(e) = self.editor.open_file(&p) {
+                    self.editor.set_status(e, true);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.editor
+                    .set_status("file dialog failed to open (desktop portal error)", true);
+            }
+        }
+    }
+
+    /// Save an untitled editor buffer to a picked path via the tokio runtime.
+    pub(crate) fn editor_save_as_dialog(&mut self, close_tab_after: Option<usize>) {
+        let dir = self.workspace_dir();
+        let suggested = self
+            .editor
+            .active_buffer()
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| "untitled.txt".to_string());
+        let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.rt.block_on(async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Save file")
+                    .set_directory(&dir)
+                    .set_file_name(&suggested)
+                    .save_file()
+                    .await
+            })
+        }));
+        match picked {
+            Ok(Some(handle)) => {
+                let target = handle.path().to_path_buf();
+                if let Some(saved_path) = self.editor.save_active_as(&target) {
+                    if let Some(parent) = saved_path.parent() {
+                        self.file_tree.expanded.insert(parent.to_path_buf());
+                    }
+                    self.preview.force_rescan(&dir);
+                    if let Some(idx) = close_tab_after {
+                        self.editor.force_close_tab(idx);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.editor
+                    .set_status("save dialog failed to open (desktop portal error)", true);
+            }
+        }
     }
 
     // ---- sessions ---------------------------------------------------------
@@ -320,6 +448,7 @@ impl App {
             self.stop();
             self.live.clear();
             self.live_steps.clear();
+            self.chat_subagents.clear();
             self.cards.clear();
             self.error = None;
             self.focus_composer = true;
@@ -337,6 +466,8 @@ impl App {
         self.session = Some(fresh);
         self.refresh_sessions();
         self.live.clear();
+        self.live_steps.clear();
+        self.chat_subagents.clear();
         self.cards.clear();
         self.error = None;
         self.focus_composer = true;
@@ -350,6 +481,8 @@ impl App {
             Ok(s) => {
                 self.session = Some(s);
                 self.live.clear();
+                self.live_steps.clear();
+                self.chat_subagents.clear();
                 self.cards.clear();
                 self.error = None;
             }
@@ -416,28 +549,105 @@ impl App {
 
     // ---- plugins ----------------------------------------------------------
 
-    /// Connect MCP servers off-thread and report tools back to the UI.
+    /// Connect initial startup MCP servers off-thread; on-demand servers stay
+    /// in standby until work demands them.
     fn boot_mcp(&mut self) {
-        let servers = self.plugins.mcp.clone();
+        let servers: BTreeMap<String, harness_core::config::McpServer> = self
+            .plugins
+            .mcp
+            .iter()
+            .filter(|(n, s)| s.boots_at_startup(n))
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
         let conns = Arc::clone(&self.mcp);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.mcp_rx = Some(rx);
         self.mcp_errors.clear();
         self.mcp_failures.clear();
         self.mcp_tool_counts.clear();
-        self.mcp_connecting = servers
-            .iter()
-            .filter(|(_, s)| s.enabled)
-            .map(|(n, _)| n.clone())
-            .collect();
+        self.mcp_connecting = servers.keys().cloned().collect();
         self.rebuild_mcp_status();
 
         if let Ok(mut guard) = conns.try_lock() {
             guard.clear();
         }
-        self.rt.spawn(async move {
-            mcp::connect_streaming(servers, tx).await;
+        if !servers.is_empty() {
+            self.rt.spawn(async move {
+                mcp::connect_streaming(servers, tx).await;
+            });
+        }
+    }
+
+    /// Connect any enabled on-demand MCP servers that the current prompt or
+    /// workspace needs, waiting briefly so their tools are available on turn 1.
+    fn ensure_mcp_for_work(&mut self, prompt: &str, workspace: Option<&std::path::Path>) {
+        let needed = mcp::needed_mcp_servers(prompt, workspace, &self.plugins.mcp);
+        let mut to_boot = BTreeMap::new();
+        for name in needed {
+            if self.mcp_tool_counts.contains_key(&name)
+                || self.mcp_connecting.contains(&name)
+                || self.mcp_errors.contains_key(&name)
+            {
+                continue;
+            }
+            if let Some(srv) = self.plugins.mcp.get(&name) {
+                if srv.enabled {
+                    to_boot.insert(name.clone(), srv.clone());
+                    self.mcp_connecting.insert(name);
+                }
+            }
+        }
+        if to_boot.is_empty() {
+            return;
+        }
+        self.rebuild_mcp_status();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let boots = self.rt.block_on(async move {
+            let mut out = Vec::new();
+            let handle = tokio::spawn(async move {
+                mcp::connect_streaming(to_boot, tx).await;
+            });
+            let deadline = tokio::time::sleep(std::time::Duration::from_millis(3500));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(b) => out.push(b),
+                            None => break,
+                        }
+                    }
+                }
+            }
+            let _ = handle.await;
+            while let Ok(b) = rx.try_recv() {
+                out.push(b);
+            }
+            out
         });
+
+        for boot in boots {
+            self.mcp_connecting.remove(&boot.name);
+            let count = boot.tools.len();
+            if let Some(conn) = boot.conn {
+                let mut guard = self.rt.block_on(self.mcp.lock());
+                guard.insert(boot.name.clone(), conn);
+            }
+            for tool in boot.tools {
+                self.registry.register(tool);
+            }
+            if count > 0 || boot.error.is_none() {
+                self.mcp_tool_counts.insert(boot.name.clone(), count);
+            }
+            if let Some(err) = boot.error {
+                self.mcp_errors.insert(boot.name.clone(), err);
+            } else {
+                self.mcp_errors.remove(&boot.name);
+            }
+        }
+        self.rebuild_mcp_status();
     }
 
     fn rebuild_mcp_status(&mut self) {
@@ -452,9 +662,10 @@ impl App {
                     format!("{name} — connecting…")
                 } else if let Some(err) = self.mcp_errors.get(name) {
                     format!("{name} — failed ({err})")
-                } else {
-                    let t = self.mcp_tool_counts.get(name).copied().unwrap_or(0);
+                } else if let Some(t) = self.mcp_tool_counts.get(name) {
                     format!("{name} — connected ({t} tools)")
+                } else {
+                    format!("{name} — standby (on demand)")
                 }
             })
             .collect();
@@ -656,6 +867,7 @@ impl App {
                 args: argv,
                 env: Default::default(),
                 enabled: true,
+                startup: Default::default(),
             },
         );
         self.browser_line.clear();
@@ -841,7 +1053,11 @@ impl App {
         let Some(spec) = harness_core::models::provider(provider_id) else {
             return;
         };
-        if !spec.live || (!spec.local && spec.id != "openrouter" && !harness_core::models::is_configured(spec)) {
+        if !spec.live
+            || (!spec.local
+                && !matches!(spec.id, "openrouter" | "kilocode")
+                && !harness_core::models::is_configured(spec))
+        {
             return;
         }
         let http = self.http.clone();
@@ -911,7 +1127,11 @@ impl App {
             } => {
                 let mut err_msg = None;
                 if !api_key.trim().is_empty() && !api_key_env.trim().is_empty() {
-                    if let Err(e) = config::save_key_named(&api_key_env, api_key.trim()) {
+                    if let Err(e) = harness_core::keypool::upsert_single_key(
+                        &api_key_env,
+                        api_key.trim(),
+                        None,
+                    ) {
                         err_msg = Some(format!("could not save {api_key_env}: {e}"));
                     }
                 }
@@ -926,8 +1146,14 @@ impl App {
                 } else {
                     self.model_factory.setup_api_key.clear();
                     self.model_factory.errors.remove(&provider_id);
+                    if !api_key_env.trim().is_empty() {
+                        self.model_factory.load_pool_for_env(api_key_env.trim());
+                    }
+                    self.model_factory
+                        .refresh_all_pool_summaries(&self.config.custom_providers);
                     // Refresh resolved base URL if the active model belongs to this provider.
-                    if harness_core::models::provider_for_model(&self.config.model_id) == provider_id {
+                    if harness_core::models::provider_for_model(&self.config.model_id) == provider_id
+                    {
                         self.config.base_url =
                             harness_core::provider::base_url_for(&self.config.model_id);
                         let _ = self.config.save();
@@ -940,9 +1166,149 @@ impl App {
                     self.start_model_fetch(&provider_id);
                 }
             }
+            ui::model_factory::ModelFactoryAction::SaveKeyPool {
+                provider_id,
+                api_key_env,
+                base_url,
+                base_url_env,
+                slots,
+            } => {
+                let existing = harness_core::keypool::editable_slots_for_env(&api_key_env);
+                let mut merged: Vec<harness_core::keypool::KeySlot> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, edit)| {
+                        let by_label = existing
+                            .iter()
+                            .find(|s| s.label.eq_ignore_ascii_case(edit.label.trim()))
+                            .map(|s| s.key.as_str());
+                        let prev = existing
+                            .get(i)
+                            .map(|s| s.key.as_str())
+                            .or(by_label)
+                            .unwrap_or("");
+                        let next_key = if let Some(rep) = &edit.replacement_key {
+                            rep.trim().to_string()
+                        } else if edit.clear {
+                            String::new()
+                        } else {
+                            prev.to_string()
+                        };
+                        harness_core::keypool::KeySlot {
+                            label: edit.label.clone(),
+                            key: next_key,
+                            enabled: edit.enabled,
+                        }
+                    })
+                    .collect();
+
+                // Support bulk-pasting comma/newline-separated keys in one field by splitting across slots.
+                let mut overflow: Vec<String> = Vec::new();
+                for s in &mut merged {
+                    if s.key.contains(',') || s.key.contains('\n') {
+                        let mut parts: Vec<String> = s
+                            .key
+                            .split([',', '\n', '\r'])
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !parts.is_empty() {
+                            s.key = parts.remove(0);
+                            overflow.extend(parts);
+                        }
+                    }
+                }
+                for extra in overflow {
+                    if merged.iter().any(|s| s.key.trim() == extra) {
+                        continue;
+                    }
+                    if let Some(empty) = merged.iter_mut().find(|s| s.key.trim().is_empty()) {
+                        empty.key = extra;
+                        empty.enabled = true;
+                    } else {
+                        let idx = merged.len();
+                        merged.push(harness_core::keypool::KeySlot {
+                            label: harness_core::keypool::DEFAULT_ACCOUNT_SLOTS
+                                .get(idx)
+                                .copied()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("Account #{}", idx + 1)),
+                            key: extra,
+                            enabled: true,
+                        });
+                    }
+                }
+
+                let mut err_msg = None;
+                if !api_key_env.trim().is_empty() {
+                    if let Err(e) = harness_core::keypool::save_slots_for_env(&api_key_env, &merged)
+                    {
+                        err_msg = Some(format!("could not save {api_key_env} pool: {e}"));
+                    }
+                }
+                if err_msg.is_none() && !base_url_env.trim().is_empty() {
+                    let trimmed_url = base_url.trim().trim_end_matches('/');
+                    if let Err(e) = config::save_key_named(&base_url_env, trimmed_url) {
+                        err_msg = Some(format!("could not save {base_url_env}: {e}"));
+                    }
+                }
+                if let Some(e) = err_msg {
+                    self.model_factory.errors.insert(provider_id, e);
+                } else {
+                    self.model_factory.errors.remove(&provider_id);
+                    self.model_factory.load_pool_for_env(&api_key_env);
+                    self.model_factory
+                        .refresh_all_pool_summaries(&self.config.custom_providers);
+                    if harness_core::models::provider_for_model(&self.config.model_id) == provider_id
+                    {
+                        self.config.base_url =
+                            harness_core::provider::base_url_for(&self.config.model_id);
+                        let _ = self.config.save();
+                    }
+                    let sum = harness_core::keypool::pool_summary_for_env(&api_key_env);
+                    self.status = Some(format!(
+                        "Saved {}/{} account key(s) for {} ({})",
+                        sum.total_configured,
+                        merged.len(),
+                        provider_id,
+                        api_key_env
+                    ));
+                    self.start_model_fetch(&provider_id);
+                }
+            }
+            ui::model_factory::ModelFactoryAction::RotateKeyPool {
+                provider_id,
+                api_key_env,
+            } => {
+                if let Some(next_lbl) = harness_core::keypool::rotate_next(&api_key_env) {
+                    self.model_factory.load_pool_for_env(&api_key_env);
+                    self.model_factory
+                        .refresh_all_pool_summaries(&self.config.custom_providers);
+                    self.status = Some(format!(
+                        "Switched {provider_id} ({api_key_env}) active account to {next_lbl}"
+                    ));
+                }
+            }
+            ui::model_factory::ModelFactoryAction::ClearKeyCooldowns {
+                provider_id,
+                api_key_env,
+            } => {
+                harness_core::keypool::clear_cooldowns(&api_key_env);
+                self.model_factory.load_pool_for_env(&api_key_env);
+                self.model_factory
+                    .refresh_all_pool_summaries(&self.config.custom_providers);
+                self.status = Some(format!(
+                    "Cleared rate/daily cooldowns for {provider_id} ({api_key_env})"
+                ));
+            }
             ui::model_factory::ModelFactoryAction::SaveCustomProvider { provider, api_key } => {
                 if !api_key.trim().is_empty() && !provider.api_key_env.trim().is_empty() {
-                    if let Err(e) = config::save_key_named(&provider.api_key_env, api_key.trim()) {
+                    if let Err(e) = harness_core::keypool::upsert_single_key(
+                        &provider.api_key_env,
+                        api_key.trim(),
+                        None,
+                    ) {
                         self.error = Some(format!("could not save custom provider key: {e}"));
                         ctx.request_repaint();
                         return;
@@ -958,6 +1324,8 @@ impl App {
                 } else {
                     self.model_factory.selected_provider = id.clone();
                     self.model_factory.setup_base_url = base_url;
+                    self.model_factory
+                        .refresh_all_pool_summaries(&self.config.custom_providers);
                     self.status = Some(format!("Saved custom provider {id}"));
                     self.start_model_fetch(&id);
                 }
@@ -976,7 +1344,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn select_model(&mut self, model_id: &str, family: &str) {
+    fn select_model(&mut self, model_id: &str, _family: &str) {
         self.config.model_id = model_id.to_string();
         self.config.base_url = harness_core::provider::base_url_for(model_id);
         // Keep the legacy DeepSeek enum in step so older config paths agree.
@@ -985,12 +1353,8 @@ impl App {
         } else {
             ModelChoice::Flash
         };
-        self.status = Some(format!(
-            "Model: {}  ·  {}",
-            harness_core::models::display_name(model_id),
-            family
-        ));
         self.model_factory.manual = model_id.to_string();
+        self.status = None;
         self.error = None;
         if let Err(e) = self.config.save() {
             self.error = Some(format!("could not save the model choice: {e}"));
@@ -1179,6 +1543,7 @@ impl App {
         let same_trailing = session.messages.last().is_some_and(|m| {
             m.role == "user" && m.content.trim() == text.trim() && m.images == images
         });
+        let work_prompt = text.clone();
         if same_trailing {
             if let Some(last) = session.messages.last_mut() {
                 last.ts = Some(chrono::Utc::now());
@@ -1230,6 +1595,7 @@ impl App {
         };
 
         let (appr_tx, appr_rx) = agent::approval_channel();
+        self.ensure_mcp_for_work(&work_prompt, project_dir_is_usable(&project_dir).then_some(project_dir.as_path()));
         let mut registry = self.registry.clone();
         if project_dir_is_usable(&project_dir) {
             registry.set_cwd(&project_dir);
@@ -1269,6 +1635,7 @@ impl App {
         self.events = Some(rx);
         self.approvals = Some(appr_tx);
         self.busy = true;
+        self.live.touch_thinking();
         self.focus_composer = true;
         ctx.request_repaint();
     }
@@ -1368,6 +1735,7 @@ impl App {
         }
 
         // Full tool access for the whole crew.
+        self.ensure_mcp_for_work(&task, project_dir_is_usable(&project_dir).then_some(project_dir.as_path()));
         let mut registry = self.registry.clone();
         registry.set_auto_approve(true);
         if project_dir_is_usable(&project_dir) {
@@ -1500,10 +1868,29 @@ impl App {
                     session.messages.push(message);
                 }
                 self.live.clear();
+                if self.busy {
+                    self.live.touch_thinking();
+                }
                 self.persist();
             }
             LoopEvent::StepsUpdated(steps) => {
                 self.live_steps = steps;
+            }
+            LoopEvent::Subagent(progress) => {
+                if let Some(existing) = self
+                    .chat_subagents
+                    .iter_mut()
+                    .find(|s| s.call_id == progress.call_id)
+                {
+                    *existing = progress;
+                } else {
+                    self.chat_subagents.push(progress);
+                }
+            }
+            LoopEvent::KeyRotated(notice) => {
+                self.status = Some(notice);
+                self.model_factory
+                    .refresh_all_pool_summaries(&self.config.custom_providers);
             }
             LoopEvent::Finished { .. } => {
                 self.busy = false;
@@ -1569,6 +1956,12 @@ impl App {
                 self.reconnect();
             }
             SettingsAction::OpenModelFactory => self.open_model_factory(),
+            SettingsAction::OpenFreeProviders => {
+                self.model_factory
+                    .open_free_pools(&self.config.custom_providers);
+                self.fetch_all_ready_models(true);
+                self.start_model_fetch("kilocode");
+            }
             SettingsAction::OpenAddProvider => {
                 self.open_model_factory();
                 self.model_factory.adding_custom = true;

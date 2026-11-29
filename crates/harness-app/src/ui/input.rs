@@ -41,121 +41,238 @@ pub struct ComposerState<'a> {
 
 pub fn show(ui: &mut Ui, state: &mut ComposerState<'_>) -> Option<ComposerAction> {
     let mut action = None;
+    let focus_flag_id = egui::Id::new("composer-has-focus");
+    let was_focused: bool = ui.memory(|m| m.data.get_temp(focus_flag_id)).unwrap_or(false);
 
-    for (i, att) in state.attachments.iter().enumerate() {
-        ui.horizontal(|ui| {
-            let kind = if att.is_image() { "img" } else { "txt" };
-            ui.label(
-                RichText::new(format!("{kind} · {}", short_path(&att.path)))
-                    .color(theme::dim())
-                    .small(),
-            );
-            if ui.small_button("x").clicked() {
-                action = Some(ComposerAction::RemoveAttachment(i));
-            }
-        });
-    }
-
-    let hint = if state.busy {
-        "Generating…  (Stop to abort)"
+    let focus_t = ui.ctx().animate_bool(focus_flag_id.with("anim"), was_focused);
+    let border_color = if state.voice == VoiceStatus::Recording {
+        theme::danger()
     } else {
-        "Ask anything…  (Enter to send, Shift+Enter for a new line, drop files to attach)"
+        let idle = theme::border_strong();
+        let active = theme::accent().gamma_multiply(0.82);
+        let lerp = |a: u8, b: u8| ((a as f32) + (b as f32 - a as f32) * focus_t).round() as u8;
+        egui::Color32::from_rgba_unmultiplied(
+            lerp(idle.r(), active.r()),
+            lerp(idle.g(), active.g()),
+            lerp(idle.b(), active.b()),
+            lerp(idle.a(), active.a()),
+        )
     };
+    let border_w = 1.0 + focus_t * 0.35;
 
-    let response = crate::ui::text_edit(
-        ui,
-        state.draft,
-        crate::ui::TextEditSpec::multiline()
-            .hint(hint)
-            .rows(3)
-            .width(f32::INFINITY),
-    );
-    if state.request_focus {
-        response.request_focus();
-    }
-
-    // Enter sends; Shift+Enter inserts a newline.
-    if response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
-        action = Some(ComposerAction::Send);
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button("Attach")
-            .on_hover_text("Attach text or image files (you can also drop them on the window)")
-            .clicked()
-        {
-            action = Some(ComposerAction::Attach);
-        }
-
-        let mic_label = match state.voice {
-            VoiceStatus::Idle => "Mic".to_string(),
-            VoiceStatus::Recording => match state.recording_secs {
-                Some(secs) => format!("Stop mic {secs:.0}s"),
-                None => "Stop mic".to_string(),
-            },
-            VoiceStatus::Transcribing => "Transcribing…".to_string(),
-        };
-        if ui
-            .button(mic_label)
-            .on_hover_text("Record speech and put the transcription in the composer")
-            .clicked()
-            && state.voice != VoiceStatus::Transcribing
-        {
-            action = Some(ComposerAction::ToggleMic);
-        }
-
-        let current = state
-            .selected_model
-            .as_deref()
-            .unwrap_or_else(|| model_label(*state.model));
-        let current_name = harness_core::models::display_name(current);
-        if ui
-            .button(format!("Model: {current_name}"))
-            .on_hover_text(format!("{current}\nOpen the full provider → model factory"))
-            .clicked()
-        {
-            action = Some(ComposerAction::OpenModelFactory);
-        }
-
-        egui::ComboBox::from_id_salt("effort-picker")
-            .selected_text(effort_label(*state.effort))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(state.effort, EffortChoice::None, "thinking off");
-                ui.selectable_value(state.effort, EffortChoice::Low, "effort: low");
-                ui.selectable_value(state.effort, EffortChoice::High, "effort: high");
-                ui.selectable_value(state.effort, EffortChoice::Max, "effort: max");
-            });
-
-        if state.tool_count > 0 {
-            ui.label(
-                RichText::new(format!("{} tools", state.tool_count))
-                    .color(theme::dim())
-                    .small(),
-            );
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if state.busy {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Stop").color(theme::text()).strong())
-                            .fill(theme::danger()),
-                    )
-                    .clicked()
-                {
-                    action = Some(ComposerAction::Stop);
-                }
-            } else {
-                let send =
-                    egui::Button::new(RichText::new("Send").color(theme::on_accent()).strong())
-                        .fill(theme::accent());
-                if ui.add(send).clicked() {
-                    action = Some(ComposerAction::Send);
-                }
+    // Unified inset Composer Capsule: attachments, frameless input, and control bar
+    // live inside a single cohesive container with concentric corner radii.
+    egui::Frame::none()
+        .fill(theme::field())
+        .stroke(egui::Stroke::new(border_w, border_color))
+        .rounding(egui::Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(13.0, 10.0))
+        .show(ui, |ui| {
+            if !state.attachments.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    for (i, att) in state.attachments.iter().enumerate() {
+                        let kind = if att.is_image() { "IMG" } else { "FILE" };
+                        egui::Frame::none()
+                            .fill(theme::card())
+                            .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        RichText::new(kind)
+                                            .color(theme::accent())
+                                            .monospace()
+                                            .size(10.0)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(short_path(&att.path))
+                                            .color(theme::text_secondary())
+                                            .size(11.5),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("✕").color(theme::dim()).size(10.5),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Remove attachment")
+                                        .clicked()
+                                    {
+                                        action = Some(ComposerAction::RemoveAttachment(i));
+                                    }
+                                });
+                            });
+                    }
+                });
+                ui.add_space(4.0);
             }
+
+            let hint = if state.busy {
+                "Agent is working…  (type your next prompt or click Stop)"
+            } else {
+                "Ask anything, @file, or /command…  (Enter to send · Shift+Enter for newline · drop files)"
+            };
+
+            let response = crate::ui::text_edit(
+                ui,
+                state.draft,
+                crate::ui::TextEditSpec::multiline()
+                    .hint(hint)
+                    .rows(2)
+                    .frame(false)
+                    .width(f32::INFINITY),
+            );
+            if state.request_focus {
+                response.request_focus();
+            }
+            let now_focused = response.has_focus();
+            ui.memory_mut(|m| m.data.insert_temp(focus_flag_id, now_focused));
+
+            // Enter sends; Shift+Enter inserts a newline.
+            if now_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                action = Some(ComposerAction::Send);
+            }
+
+            ui.add_space(4.0);
+            // Place Send/Stop FIRST on the right so narrow center columns wrap
+            // left-hand controls cleanly without ever colliding with Send.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if state.busy {
+                    let stop = egui::Button::new(
+                        RichText::new("■  Stop")
+                            .color(egui::Color32::WHITE)
+                            .strong()
+                            .size(12.5),
+                    )
+                    .fill(theme::danger())
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(7.0))
+                    .min_size(egui::vec2(72.0, 26.0));
+                    if ui
+                        .add(stop)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        action = Some(ComposerAction::Stop);
+                    }
+                } else {
+                    let can_send = is_sendable(state.draft, state.attachments.len());
+                    if crate::ui::primary_button(ui, "Send  ↵", can_send).clicked() {
+                        action = Some(ComposerAction::Send);
+                    }
+                }
+
+                let remain = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(remain, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if crate::ui::ghost_button(ui, "+ Attach")
+                            .on_hover_text(
+                                "Attach text or image files (or drop them onto the window)",
+                            )
+                            .clicked()
+                        {
+                            action = Some(ComposerAction::Attach);
+                        }
+
+                        match state.voice {
+                            VoiceStatus::Idle => {
+                                if crate::ui::ghost_button(ui, "🎤 Mic")
+                                    .on_hover_text(
+                                        "Record speech and transcribe into the composer",
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ComposerAction::ToggleMic);
+                                }
+                            }
+                            VoiceStatus::Recording => {
+                                let label = match state.recording_secs {
+                                    Some(secs) => format!("● Stop {secs:.0}s"),
+                                    None => "● Stop mic".to_string(),
+                                };
+                                if crate::ui::clickable_pill(ui, &label, theme::danger(), false)
+                                    .on_hover_text("Stop recording and transcribe")
+                                    .clicked()
+                                {
+                                    action = Some(ComposerAction::ToggleMic);
+                                }
+                            }
+                            VoiceStatus::Transcribing => {
+                                crate::ui::pill_badge(ui, "Transcribing…", theme::warn());
+                            }
+                        }
+
+                        let current = state
+                            .selected_model
+                            .as_deref()
+                            .unwrap_or_else(|| model_label(*state.model));
+                        let current_name = harness_core::models::display_name(current);
+                        let prov = harness_core::models::provider_for_model(current);
+                        let max_chars = if remain < 460.0 { 16 } else { 28 };
+                        let short_model = if current_name.chars().count() > max_chars {
+                            let cut: String = current_name.chars().take(max_chars).collect();
+                            format!("{cut}…")
+                        } else {
+                            current_name
+                        };
+                        let model_pill_label = if remain < 380.0 {
+                            format!("◆ {short_model} ▾")
+                        } else {
+                            format!("◆ {short_model} · {prov} ▾")
+                        };
+                        if crate::ui::clickable_pill(ui, &model_pill_label, theme::accent(), true)
+                            .on_hover_text(format!(
+                                "Active model: {current}\nTools ready: {}\nClick to open the Provider & Model Factory",
+                                state.tool_count
+                            ))
+                            .clicked()
+                        {
+                            action = Some(ComposerAction::OpenModelFactory);
+                        }
+
+                        egui::ComboBox::from_id_salt("effort-picker")
+                            .width(88.0)
+                            .selected_text(
+                                RichText::new(effort_label(*state.effort))
+                                    .color(theme::text_secondary())
+                                    .size(11.5),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    state.effort,
+                                    EffortChoice::None,
+                                    "thinking off",
+                                );
+                                ui.selectable_value(
+                                    state.effort,
+                                    EffortChoice::Low,
+                                    "effort: low",
+                                );
+                                ui.selectable_value(
+                                    state.effort,
+                                    EffortChoice::High,
+                                    "effort: high",
+                                );
+                                ui.selectable_value(
+                                    state.effort,
+                                    EffortChoice::Max,
+                                    "effort: max",
+                                );
+                            });
+                    },
+                );
+            });
         });
-    });
 
     action
 }

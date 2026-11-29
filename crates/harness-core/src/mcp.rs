@@ -503,6 +503,62 @@ pub async fn collect_registered(
     out
 }
 
+/// Decide which enabled MCP servers are demanded by the current prompt or
+/// workspace so on-demand servers stay dormant until work actually needs them.
+pub fn needed_mcp_servers(
+    prompt: &str,
+    workspace: Option<&std::path::Path>,
+    servers: &std::collections::BTreeMap<String, McpServer>,
+) -> Vec<String> {
+    let p = prompt.to_ascii_lowercase();
+    let has_any = |needles: &[&str]| needles.iter().any(|n| p.contains(n));
+
+    let in_unity_ws = workspace.is_some_and(|w| {
+        w.join("Assets").is_dir() && w.join("ProjectSettings").is_dir()
+    });
+    let in_vercel_ws = workspace.is_some_and(|w| w.join("vercel.json").is_file());
+
+    let mut needed = Vec::new();
+    for (name, srv) in servers {
+        if !srv.enabled {
+            continue;
+        }
+        let n = name.to_ascii_lowercase();
+        let cmd_blob = format!("{} {}", srv.command, srv.args.join(" ")).to_ascii_lowercase();
+
+        // Direct mention by server name
+        let direct = p.contains(&n);
+
+        // Domain-based matching
+        let browser = (n.contains("chrome") || n.contains("browser") || n.contains("playwright") || n.contains("puppeteer") || cmd_blob.contains("aura-chrome"))
+            && has_any(&["chrome", "browser", "webpage", "website", "http://", "https://", "tab", "click", "screenshot", "scrape", "chatgpt", "drive.google", "login"]);
+
+        let unity = (n.contains("unity") || cmd_blob.contains("unity"))
+            && (in_unity_ws || has_any(&["unity", ".unity", "prefab", "gameobject", "scene", "c#"]));
+
+        let vercel = (n.contains("vercel") || cmd_blob.contains("vercel"))
+            && (in_vercel_ws || has_any(&["vercel", "deploy", "preview url"]));
+
+        let pdf = (n.contains("pdf") || cmd_blob.contains("pdf"))
+            && has_any(&["pdf", ".pdf", "invoice", "extract pages"]);
+
+        let github = (n.contains("github") || cmd_blob.contains("github"))
+            && has_any(&["github", "pull request", "pr ", "issue", "gh "]);
+
+        let db = (n.contains("sql") || n.contains("postgres") || n.contains("mysql") || n.contains("sqlite") || n.contains("db"))
+            && has_any(&["sql", "database", "postgres", "mysql", "sqlite", "schema", "query", ".db"]);
+
+        let figma = n.contains("figma") && has_any(&["figma", "frame", "mockup"]);
+
+        let memory = n.contains("mnemai") || n == "memory" || n.ends_with("-memory");
+
+        if direct || browser || unity || vercel || pdf || github || db || figma || memory {
+            needed.push(name.clone());
+        }
+    }
+    needed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +641,48 @@ mod tests {
         assert_eq!(raw.len(), 1);
         assert_eq!(raw[0].0, "memory_search");
         assert_eq!(raw[0].1.name, "mcp_my_server_memory_search");
+    }
+
+    #[test]
+    fn needed_mcp_servers_picks_only_demanded_work() {
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "mnemai".into(),
+            McpServer {
+                command: "mnemai".into(),
+                args: vec!["serve".into()],
+                env: Default::default(),
+                enabled: true,
+                startup: crate::config::McpStartup::Auto,
+            },
+        );
+        servers.insert(
+            "aura-chrome".into(),
+            McpServer {
+                command: "node".into(),
+                args: vec!["mcp.js".into()],
+                env: Default::default(),
+                enabled: true,
+                startup: crate::config::McpStartup::Auto,
+            },
+        );
+        servers.insert(
+            "unity-editor-mcp".into(),
+            McpServer {
+                command: "unity".into(),
+                args: vec!["mcp".into()],
+                env: Default::default(),
+                enabled: true,
+                startup: crate::config::McpStartup::Auto,
+            },
+        );
+
+        let web_needed = needed_mcp_servers("Open https://example.com in chrome", None, &servers);
+        assert!(web_needed.contains(&"mnemai".to_string()));
+        assert!(web_needed.contains(&"aura-chrome".to_string()));
+        assert!(!web_needed.contains(&"unity-editor-mcp".to_string()));
+
+        let plain_needed = needed_mcp_servers("Refactor main.rs", None, &servers);
+        assert_eq!(plain_needed, vec!["mnemai".to_string()]);
     }
 }

@@ -31,6 +31,8 @@ pub struct LiveTurn {
     /// Seconds spent thinking, frozen once the turn completes.
     pub reasoning_secs: Option<f32>,
     pub reasoning_started: Option<std::time::Instant>,
+    /// Start of the current in-flight wait so the rainbow cubes show elapsed seconds.
+    pub thinking_started: Option<std::time::Instant>,
 }
 
 impl LiveTurn {
@@ -39,6 +41,13 @@ impl LiveTurn {
         self.content.clear();
         self.reasoning_secs = None;
         self.reasoning_started = None;
+        self.thinking_started = None;
+    }
+
+    pub fn touch_thinking(&mut self) {
+        if self.thinking_started.is_none() {
+            self.thinking_started = Some(std::time::Instant::now());
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,33 +96,50 @@ pub fn show(ui: &mut Ui, state: &mut ChatState<'_>) -> Option<ChatAction> {
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            if state.messages.is_empty() && state.live.is_empty() {
-                welcome(ui);
-                render_notes(ui, state.notes);
-                return;
-            }
+            let avail = ui.available_width();
+            let col_w = avail.min(860.0);
+            let side = ((avail - col_w) * 0.5).max(0.0);
 
-            {
-                let rows = transcript_rows(state.messages, state.cards);
-                for row in &rows {
-                    let result = match row {
-                        TranscriptRow::Message(msg) => {
-                            render_message(ui, state.cache, state.images, msg)
-                        }
-                        TranscriptRow::Call { call, result, card } => {
-                            render_call(ui, state.images, call, *result, *card, state.busy)
-                        }
-                        TranscriptRow::Orphan(card) => render_orphan_card(ui, card, state.busy),
-                    };
-                    if result.is_some() {
-                        action = result;
-                    }
+            ui.horizontal(|ui| {
+                if side > 0.5 {
+                    ui.add_space(side);
                 }
-            }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        if state.messages.is_empty() && state.live.is_empty() {
+                            welcome(ui);
+                            render_notes(ui, state.notes);
+                            return;
+                        }
 
-            render_notes(ui, state.notes);
-            render_live(ui, state);
-            turn_footer(ui, state.messages, state.busy);
+                        ui.add_space(4.0);
+                        let rows = transcript_rows(state.messages, state.cards);
+                        for (row_idx, row) in rows.iter().enumerate() {
+                            let result = match row {
+                                TranscriptRow::Message(msg) => {
+                                    render_message(ui, row_idx, state.cache, state.images, msg)
+                                }
+                                TranscriptRow::Call { call, result, card } => {
+                                    render_call(ui, state.images, call, *result, *card, state.busy)
+                                }
+                                TranscriptRow::Orphan(card) => {
+                                    render_orphan_card(ui, card, state.busy)
+                                }
+                            };
+                            if result.is_some() {
+                                action = result;
+                            }
+                        }
+
+                        render_notes(ui, state.notes);
+                        render_live(ui, state);
+                        turn_footer(ui, state.messages, state.busy);
+                        ui.add_space(8.0);
+                    },
+                );
+            });
         });
 
     show_message_menu(ui, &mut action);
@@ -218,57 +244,138 @@ fn transcript_rows<'a>(messages: &'a [Message], cards: &'a [ToolCard]) -> Vec<Tr
 }
 
 fn welcome(ui: &mut Ui) {
-    ui.add_space(ui.available_height() * 0.28);
+    let top_space = (ui.available_height() * 0.14).clamp(24.0, 96.0);
+    ui.add_space(top_space);
     ui.vertical_centered(|ui| {
+        theme::stripes_height(ui, 72.0, 3.0);
+        ui.add_space(10.0);
         ui.label(
             RichText::new("Aura Harness")
                 .color(theme::text())
                 .strong()
-                .size(22.0),
+                .size(24.0),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("What would you like to build or inspect?")
+            RichText::new("Autonomous multi-provider engineering workstation")
                 .color(theme::dim())
-                .size(13.0),
+                .size(13.5),
         );
+    });
+    ui.add_space(24.0);
+
+    let cards = [
+        (
+            "◆  Model Switchboard",
+            "Click the model pill below to live-fetch providers, Coding Plans, OpenRouter, or local LM Studio models.",
+        ),
+        (
+            "/  Slash Commands",
+            "Type / or press Ctrl+P in the composer to run workflows, inspect sessions, or invoke Aura engine tools.",
+        ),
+        (
+            "●  MCP Patchbay & Chrome",
+            "Connect stdio/WebSocket MCP servers, shared Mnemai memory, and live Chrome tabs in the Plugins panel.",
+        ),
+        (
+            "≡  Live Preview & Crew",
+            "Press Ctrl+B to inspect workspace files, auto-render Web/APK builds, or dispatch parallel subagents.",
+        ),
+    ];
+
+    ui.columns(2, |cols| {
+        for (idx, (title, desc)) in cards.iter().enumerate() {
+            let col = &mut cols[idx % 2];
+            crate::ui::section_card(col, |ui| {
+                ui.set_min_height(58.0);
+                ui.label(RichText::new(*title).color(theme::accent()).strong().size(12.5));
+                ui.add_space(3.0);
+                ui.label(RichText::new(*desc).color(theme::dim()).size(11.5));
+            });
+            if idx < 2 {
+                col.add_space(8.0);
+            }
+        }
     });
 }
 
 fn render_message(
     ui: &mut Ui,
+    row_idx: usize,
     cache: &mut egui_commonmark::CommonMarkCache,
     images: &mut ImageCache,
     msg: &Message,
 ) -> Option<ChatAction> {
     let mut action = None;
+    let hover_id = ui.id().with(("msg-hover", row_idx));
+    let was_hovered: bool = ui.memory(|m| m.data.get_temp(hover_id)).unwrap_or(false);
+    let action_alpha = 0.22 + 0.78 * ui.ctx().animate_bool(hover_id.with("fade"), was_hovered);
     match msg.role.as_str() {
         "user" => {
+            ui.add_space(4.0);
             let bubble = egui::Frame::none()
-                .fill(theme::card())
+                .fill(theme::bubble())
+                .stroke(egui::Stroke::new(1.0_f32, theme::badge_stroke(theme::accent())))
                 .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-                .rounding(egui::Rounding::same(8.0))
+                .rounding(egui::Rounding::same(10.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("You").color(theme::dim()).small());
-                    for img in &msg.images {
-                        match thumbnail(ui.ctx(), images, img) {
-                            Some((tex, size)) => {
-                                ui.add(egui::Image::new((tex.id(), size)).rounding(4.0));
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        crate::ui::pill_badge(ui, "YOU", theme::accent());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !msg.content.is_empty()
+                                && crate::ui::ghost_button_alpha(ui, "Copy", action_alpha)
+                                    .on_hover_text("Copy prompt")
+                                    .clicked()
+                            {
+                                ui.ctx().copy_text(msg.content.clone());
                             }
-                            None => {
-                                ui.label(
-                                    RichText::new(format!("[{} image]", img.mime))
-                                        .color(theme::dim())
-                                        .small(),
-                                );
+                        });
+                    });
+                    if !msg.images.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for img in &msg.images {
+                                match thumbnail(ui.ctx(), images, img) {
+                                    Some((tex, size)) => {
+                                        let r = ui.add(
+                                            egui::Image::new((tex.id(), size)).rounding(6.0),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            r.rect,
+                                            6.0,
+                                            egui::Stroke::new(1.0_f32, theme::border_subtle()),
+                                        );
+                                    }
+                                    None => {
+                                        crate::ui::pill_badge(
+                                            ui,
+                                            &format!("{} image", img.mime),
+                                            theme::dim(),
+                                        );
+                                    }
+                                }
                             }
-                        }
+                        });
                     }
                     if !msg.content.is_empty() {
-                        ui.label(RichText::new(&msg.content).color(theme::text()));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&msg.content).color(theme::text()).size(13.8));
                     }
                 });
-            note_right_click(ui, bubble.response.rect, msg);
+            // Subtle accent bar on the left edge of the user card.
+            let r = bubble.response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 1.0, r.top() + 8.0),
+                    egui::pos2(r.left() + 3.5, r.bottom() - 8.0),
+                ),
+                egui::Rounding::same(1.5),
+                theme::accent(),
+            );
+            let hovered_now = ui.rect_contains_pointer(r);
+            ui.memory_mut(|m| m.data.insert_temp(hover_id, hovered_now));
+            note_right_click(ui, r, msg);
             ui.add_space(10.0);
         }
         "assistant" => {
@@ -279,14 +386,20 @@ fn render_message(
                     reasoning_block(ui, &msg.reasoning_content, None);
                 }
                 if !visible.is_empty() {
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Aura").color(theme::dim()).strong().small());
+                        ui.label(
+                            RichText::new("◆  AURA")
+                                .color(theme::accent())
+                                .strong()
+                                .size(11.0),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("copy").clicked() {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if crate::ui::ghost_button_alpha(ui, "Copy", action_alpha).clicked() {
                                 ui.ctx().copy_text(visible.to_string());
                             }
-                            if ui
-                                .small_button("speak")
+                            if crate::ui::ghost_button_alpha(ui, "▸ Speak", action_alpha)
                                 .on_hover_text("Read this answer aloud")
                                 .clicked()
                             {
@@ -294,22 +407,30 @@ fn render_message(
                             }
                         });
                     });
+                    ui.add_space(2.0);
                     markdown::show(ui, cache, &visible);
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 } else if !has_reasoning && msg.tool_calls.is_empty() {
-                    ui.label(RichText::new("(no response — retry or check error)").color(theme::dim()).small());
+                    ui.label(
+                        RichText::new("(no response — retry or check error)")
+                            .color(theme::dim())
+                            .small(),
+                    );
                 }
             });
+            let hovered_now = ui.rect_contains_pointer(block.response.rect);
+            ui.memory_mut(|m| m.data.insert_temp(hover_id, hovered_now));
             note_right_click(ui, block.response.rect, msg);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
         }
         // Only reached for a result whose call was not saved (very old
         // sessions); normal results render inside their call row.
         "tool" => {
             let card = egui::Frame::none()
                 .fill(theme::field())
+                .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
                 .inner_margin(egui::Margin::same(8.0))
-                .rounding(egui::Rounding::same(4.0))
+                .rounding(egui::Rounding::same(6.0))
                 .show(ui, |ui| {
                     ui.label(RichText::new("tool result").color(theme::dim()).small());
                     ui.label(
@@ -379,9 +500,9 @@ fn show_message_menu(ui: &mut Ui, action: &mut Option<ChatAction>) {
         .fixed_pos(menu.pos)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(130.0);
+                ui.set_min_width(150.0);
                 if ui.button("Copy message").clicked() {
-                    ui.ctx().copy_text(menu.content.clone());
+                    crate::ui::copy_text_reliable(ui.ctx(), &menu.content);
                     close = true;
                 }
                 if menu.speak
@@ -506,15 +627,27 @@ fn extract_saved_image_paths(output: &str) -> Vec<String> {
 /// Dimmed, collapsed-by-default chain of thought.
 fn reasoning_block(ui: &mut Ui, text: &str, secs: Option<f32>) {
     let header = match secs {
-        Some(s) => format!("Thought for {s:.1}s"),
-        None => "Reasoning".to_string(),
+        Some(s) => format!("◆ Thought for {s:.1}s"),
+        None => "◆ Reasoning".to_string(),
     };
-    egui::CollapsingHeader::new(RichText::new(header).color(theme::dim()).italics())
-        .id_salt(("reasoning", text.len()))
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(theme::dim()).italics());
-        });
+    egui::CollapsingHeader::new(
+        RichText::new(header)
+            .color(theme::dim())
+            .italics()
+            .size(12.0),
+    )
+    .id_salt(("reasoning", text.len()))
+    .default_open(false)
+    .show(ui, |ui| {
+        egui::Frame::none()
+            .fill(theme::field())
+            .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).color(theme::dim()).italics().size(12.2));
+            });
+    });
 }
 
 // ---- tool activity -------------------------------------------------------
@@ -702,6 +835,20 @@ fn result_preview(output: &str) -> Option<String> {
     Some(first_line(line, 150))
 }
 
+fn tool_kind_badge(name: &str) -> &'static str {
+    match name {
+        "shell" => "SHELL",
+        "read_file" => "READ",
+        "write_file" => "WRITE",
+        "edit_file" => "EDIT",
+        "list_files" | "glob" | "grep" => "SEARCH",
+        "update_steps" => "PLAN",
+        "spawn_subagent" => "AGENT",
+        _ if name.starts_with("mcp_") => "MCP",
+        _ => "TOOL",
+    }
+}
+
 fn render_call(
     ui: &mut Ui,
     images: &mut ImageCache,
@@ -715,14 +862,15 @@ fn render_call(
     let detail = friendly_call(&call.function.name, &call.function.arguments);
     let full_detail = detail.clone();
     let default_open = matches!(status, ToolStatus::Failed | ToolStatus::Warn);
+    let kind_badge = tool_kind_badge(&call.function.name);
 
     let workflow_text = match status {
-        ToolStatus::Running => format!("Workflow: Running {detail} …"),
-        ToolStatus::Waiting => format!("Workflow: Approval required for {detail}"),
-        ToolStatus::Failed => format!("Workflow: Failed {detail}"),
-        ToolStatus::Warn => format!("Workflow: {detail} (warning)"),
-        ToolStatus::Stopped => format!("Workflow: Stopped {detail}"),
-        ToolStatus::Ok => format!("Workflow: {detail}"),
+        ToolStatus::Running => format!("Running {detail} …"),
+        ToolStatus::Waiting => format!("Approval required: {detail}"),
+        ToolStatus::Failed => format!("Failed {detail}"),
+        ToolStatus::Warn => format!("{detail} (warning)"),
+        ToolStatus::Stopped => format!("Stopped {detail}"),
+        ToolStatus::Ok => detail.clone(),
     };
 
     let header_id = ui.make_persistent_id(("tool-call", call.id.as_str()));
@@ -735,19 +883,31 @@ fn render_call(
     let mut header_rect = egui::Rect::NOTHING;
     let header = state.show_header(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if status == ToolStatus::Running {
-                ui.add(egui::Spinner::new().size(10.0).color(theme::dim()));
+                ui.add(egui::Spinner::new().size(10.5).color(theme::accent()));
             } else {
-                let dot_color = match status {
-                    ToolStatus::Failed => theme::danger(),
-                    ToolStatus::Warn => theme::warn(),
-                    _ => theme::dim(),
-                };
-                ui.label(RichText::new("•").color(dot_color).small());
+                ui.label(
+                    RichText::new(status.glyph())
+                        .color(status.color())
+                        .monospace()
+                        .strong()
+                        .size(11.5),
+                );
             }
+            crate::ui::pill_badge(ui, kind_badge, status.color());
             ui.add(
-                egui::Label::new(RichText::new(&workflow_text).color(theme::dim()).small())
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(&workflow_text)
+                        .color(if matches!(status, ToolStatus::Failed) {
+                            theme::danger()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .monospace()
+                        .size(12.0),
+                )
+                .truncate(),
             );
         });
         if let Some(text) = output {
@@ -756,8 +916,8 @@ fn render_call(
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("↳ {preview}"))
-                                .color(theme::dim().gamma_multiply(0.7))
-                                .small(),
+                                .color(theme::faint())
+                                .size(11.2),
                         )
                         .truncate(),
                     );
@@ -770,32 +930,36 @@ fn render_call(
     // A command that needs a verdict can never be collapsed away: the buttons
     // are the only way the turn continues.
     if status == ToolStatus::Waiting {
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            ui.label(
-                RichText::new("This runs a local command. Approve?")
-                    .color(theme::warn())
-                    .small(),
-            );
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Approve").color(theme::on_accent()).strong())
-                        .fill(theme::accent()),
-                )
-                .clicked()
-            {
-                action = Some(ChatAction::Approve(call.id.clone()));
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Reject").color(theme::text()).strong())
-                        .fill(theme::danger()),
-                )
-                .clicked()
-            {
-                action = Some(ChatAction::Reject(call.id.clone()));
-            }
-        });
+        egui::Frame::none()
+            .fill(theme::badge_fill(theme::warn()))
+            .stroke(egui::Stroke::new(1.0_f32, theme::badge_stroke(theme::warn())))
+            .rounding(egui::Rounding::same(7.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Approve this local command execution?")
+                            .color(theme::warn())
+                            .strong()
+                            .small(),
+                    );
+                    if crate::ui::primary_button(ui, "Approve", true).clicked() {
+                        action = Some(ChatAction::Approve(call.id.clone()));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Reject").color(egui::Color32::WHITE).strong(),
+                            )
+                            .fill(theme::danger())
+                            .rounding(egui::Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(ChatAction::Reject(call.id.clone()));
+                    }
+                });
+            });
         ui.add_space(4.0);
         return action;
     }
@@ -809,19 +973,27 @@ fn render_call(
             None => "[no result recorded]",
         };
         let text = harness_core::agent::truncate_for_display(text, 12_000);
-        ui.label(
-            RichText::new(format!(
-                "{} line{}",
-                text.lines().count(),
-                if text.lines().count() == 1 { "" } else { "s" }
-            ))
-            .color(theme::dim())
-            .small(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} line{}",
+                    text.lines().count(),
+                    if text.lines().count() == 1 { "" } else { "s" }
+                ))
+                .color(theme::dim())
+                .small(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::ui::ghost_button(ui, "Copy output").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            });
+        });
         egui::Frame::none()
             .fill(theme::field())
-            .inner_margin(egui::Margin::same(8.0))
-            .rounding(egui::Rounding::same(4.0))
+            .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+            .inner_margin(egui::Margin::same(9.0))
+            .rounding(egui::Rounding::same(6.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(("tool-output", call.id.as_str()))
@@ -831,19 +1003,21 @@ fn render_call(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&text)
-                                    .color(theme::text())
+                                    .color(theme::text_secondary())
                                     .monospace()
-                                    .small(),
+                                    .size(11.8),
                             )
                             .wrap(),
                         );
                         for img_path in extract_saved_image_paths(&text) {
-                            if let Some((tex, size)) = thumbnail_from_path(ui.ctx(), images, &img_path) {
+                            if let Some((tex, size)) =
+                                thumbnail_from_path(ui.ctx(), images, &img_path)
+                            {
                                 ui.add_space(4.0);
                                 ui.image(egui::load::SizedTexture::new(tex.id(), size));
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(&img_path).color(theme::dim()).small());
-                                    if ui.small_button("Copy path").clicked() {
+                                    if crate::ui::ghost_button(ui, "Copy path").clicked() {
                                         ui.ctx().copy_text(img_path);
                                     }
                                 });
@@ -963,60 +1137,162 @@ fn render_orphan_card(ui: &mut Ui, card: &ToolCard, busy: bool) -> Option<ChatAc
 
 fn render_live(ui: &mut Ui, state: &mut ChatState<'_>) {
     if !state.steps.is_empty() {
+        let total = state.steps.len();
         let done = state
             .steps
             .iter()
             .filter(|s| s.status == "done" || s.status == "skipped")
             .count();
-        egui::Frame::none()
-            .fill(theme::card())
-            .stroke(egui::Stroke::new(1.0_f32, theme::structure()))
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-            .show(ui, |ui| {
+        crate::ui::section_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Execution plan")
+                        .color(theme::accent())
+                        .strong()
+                        .size(12.5),
+                );
+                crate::ui::pill_badge(
+                    ui,
+                    &format!("{done}/{total} steps"),
+                    if done == total {
+                        theme::ok()
+                    } else {
+                        theme::accent()
+                    },
+                );
+            });
+            let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+            let bar_w = ui.available_width();
+            let (track, _) = ui.allocate_exact_size(egui::vec2(bar_w, 4.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(track, egui::Rounding::same(2.0), theme::field());
+            if frac > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    track.min,
+                    egui::vec2((bar_w * frac).max(6.0), track.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill_rect, egui::Rounding::same(2.0), theme::accent());
+            }
+            ui.add_space(4.0);
+            for step in state.steps {
+                let (mark, color) = match step.status.as_str() {
+                    "done" => ("✓", theme::ok()),
+                    "in_progress" => ("●", theme::accent()),
+                    "failed" => ("✕", theme::danger()),
+                    "skipped" => ("–", theme::dim()),
+                    _ => ("○", theme::faint()),
+                };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Execution plan").color(theme::accent()).strong().small());
+                    ui.label(RichText::new(mark).monospace().strong().small().color(color));
                     ui.label(
-                        RichText::new(format!("· {done}/{} steps", state.steps.len()))
-                            .color(theme::dim())
-                            .small(),
+                        RichText::new(&step.title)
+                            .size(12.2)
+                            .color(if step.status == "in_progress" {
+                                theme::text()
+                            } else if step.status == "done" {
+                                theme::text_secondary()
+                            } else {
+                                theme::dim()
+                            }),
                     );
                 });
-                for step in state.steps {
-                    let (mark, color) = match step.status.as_str() {
-                        "done" => ("[x]", theme::ok()),
-                        "in_progress" => ("[>]", theme::accent()),
-                        "failed" => ("[!]", theme::danger()),
-                        "skipped" => ("[-]", theme::dim()),
-                        _ => ("[ ]", theme::dim()),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(mark).monospace().small().color(color));
-                        ui.label(RichText::new(&step.title).small().color(if step.status == "in_progress" {
-                            theme::text()
-                        } else {
-                            theme::dim()
-                        }));
-                    });
-                }
-            });
-        ui.add_space(4.0);
+            }
+        });
+        ui.add_space(6.0);
     }
     if !state.live.reasoning.is_empty() {
         reasoning_block(ui, &state.live.reasoning, state.live.reasoning_secs);
     }
     let visible = display_text(&state.live.content);
     if !visible.is_empty() {
-        ui.label(RichText::new("Aura").color(theme::dim()).strong().small());
+        ui.label(
+            RichText::new("◆  AURA")
+                .color(theme::accent())
+                .strong()
+                .size(11.0),
+        );
         markdown::show(ui, state.cache, &visible);
     }
-    if state.busy && visible.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(11.0).color(theme::dim()));
-            ui.label(RichText::new("thinking…").color(theme::dim()).small());
-        });
+    if state.busy {
+        ui.add_space(3.0);
+        let label = if visible.is_empty() { "Thinking…" } else { "Streaming…" };
+        let cube_count = if visible.is_empty() { 6 } else { 3 };
+        render_rainbow_cubes(ui, state.live.thinking_started, cube_count, label);
     }
     ui.with_layout(Layout::right_to_left(Align::TOP), |_ui| {});
+}
+
+fn rainbow_lerp(phase: f64) -> egui::Color32 {
+    const RAINBOW: [[u8; 3]; 8] = [
+        [0xff, 0x5f, 0x87],
+        [0xff, 0x87, 0x5f],
+        [0xff, 0xaf, 0x00],
+        [0xd7, 0xff, 0x00],
+        [0x00, 0xff, 0x87],
+        [0x00, 0xd7, 0xff],
+        [0x5f, 0xaf, 0xff],
+        [0xaf, 0x87, 0xff],
+    ];
+    let n = RAINBOW.len() as f64;
+    let wrapped = phase.rem_euclid(n);
+    let i0 = wrapped.floor() as usize % RAINBOW.len();
+    let i1 = (i0 + 1) % RAINBOW.len();
+    let frac = (wrapped - wrapped.floor()) as f32;
+    let mix = |a: u8, b: u8| ((a as f32) + (b as f32 - a as f32) * frac).round() as u8;
+    egui::Color32::from_rgb(
+        mix(RAINBOW[i0][0], RAINBOW[i1][0]),
+        mix(RAINBOW[i0][1], RAINBOW[i1][1]),
+        mix(RAINBOW[i0][2], RAINBOW[i1][2]),
+    )
+}
+
+/// Animated organic rainbow cubes + live elapsed timer while thinking/streaming.
+fn render_rainbow_cubes(
+    ui: &mut Ui,
+    started: Option<std::time::Instant>,
+    count: usize,
+    verb: &str,
+) {
+    let t = ui.input(|i| i.time);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let width = (count as f32) * 12.0 + 4.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        for idx in 0..count {
+            let phase = t * 4.2 - (idx as f64) * 0.72;
+            let wave = ((phase.sin() + 1.0) * 0.5) as f32;
+            let size = 4.2 + wave * 5.8; // smooth organic breathing cube 4.2..10 px
+            let cx = rect.left() + 6.0 + (idx as f32) * 12.0;
+            let cy = rect.center().y - wave * 1.6;
+            let cube = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(size, size));
+            let color = rainbow_lerp(t * 2.1 + (idx as f64) * 0.65);
+            let alpha = (0.48 + wave * 0.52).clamp(0.0, 1.0);
+            // Soft outer aura halo
+            painter.rect_filled(
+                cube.expand(1.5),
+                egui::Rounding::same(3.0),
+                color.gamma_multiply(0.16 * wave),
+            );
+            painter.rect_filled(
+                cube,
+                egui::Rounding::same(2.2),
+                color.gamma_multiply(alpha),
+            );
+        }
+        let elapsed = started
+            .map(|s| format!(" {:.1}s", s.elapsed().as_secs_f32()))
+            .unwrap_or_default();
+        ui.label(
+            RichText::new(format!("{verb}{elapsed}"))
+                .color(theme::dim())
+                .size(12.0),
+        );
+    });
 }
 
 /// "Task finished · 12 tool calls · 1m 24s" under a completed answer.
@@ -1033,9 +1309,15 @@ fn turn_footer(ui: &mut Ui, messages: &[Message], busy: bool) {
     };
     ui.add_space(8.0);
     ui.separator();
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("•").color(theme::dim()));
-        ui.label(RichText::new("Task finished").color(theme::dim()).small());
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("✓").color(theme::ok()).strong().size(11.5));
+        ui.label(
+            RichText::new("Task finished")
+                .color(theme::text_secondary())
+                .size(11.5),
+        );
         let mut meta = format!(
             "· {} tool call{}",
             stats.calls,
@@ -1044,7 +1326,7 @@ fn turn_footer(ui: &mut Ui, messages: &[Message], busy: bool) {
         if let Some(secs) = stats.secs {
             meta.push_str(&format!(" · {}", human_duration(secs)));
         }
-        ui.label(RichText::new(meta).color(theme::dim()).small());
+        ui.label(RichText::new(meta).color(theme::dim()).monospace().size(11.0));
     });
 }
 

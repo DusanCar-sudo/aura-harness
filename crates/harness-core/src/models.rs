@@ -223,10 +223,23 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         base_url_env: &["NEBIUS_BASE_URL"], prefix: "nebius/", live: true, local: false,
     },
     ProviderSpec {
+        id: "meta", name: "Meta AI (Llama API)", desc: "Llama 4 Maverick, Scout, Llama 3.3 direct API",
+        group: ProviderGroup::Cloud,
+        env_keys: &["LLAMA_API_KEY", "META_API_KEY"], base_url: Some("https://api.llama.com/compat/v1"),
+        base_url_env: &["LLAMA_BASE_URL"], prefix: "meta/", live: true, local: false,
+    },
+    ProviderSpec {
         id: "fpt", name: "FPT Cloud AI", desc: "Marketplace: DeepSeek, GLM, Qwen, Gemma, GPT-OSS",
         group: ProviderGroup::Cloud,
         env_keys: &["FPT_API_KEY"], base_url: Some("https://mkp-api.fptcloud.com/v1"),
         base_url_env: &["FPT_BASE_URL"], prefix: "fpt/", live: true, local: false,
+    },
+    ProviderSpec {
+        id: "cloudflare", name: "Cloudflare Workers AI", desc: "Workers AI OpenAI-compatible endpoint",
+        group: ProviderGroup::Cloud,
+        env_keys: &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY"],
+        base_url: Some("https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"),
+        base_url_env: &["CLOUDFLARE_BASE_URL"], prefix: "cloudflare/", live: false, local: false,
     },
     ProviderSpec {
         id: "byteplus", name: "BytePlus ModelArk", desc: "DeepSeek V4 Flash/Pro GA, Seed, Kimi",
@@ -241,7 +254,7 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         base_url_env: &["HUGGINGFACE_BASE_URL"], prefix: "huggingface/", live: true, local: false,
     },
     ProviderSpec {
-        id: "kilocode", name: "Kilo Code", desc: "Kilo Gateway API",
+        id: "kilocode", name: "Kilo Code", desc: "Kilo Auto Free, Nemotron, ERNIE & 460+ models",
         group: ProviderGroup::Cloud,
         env_keys: &["KILOCODE_API_KEY"], base_url: Some("https://api.kilocode.ai/api/openrouter"),
         base_url_env: &["KILOCODE_BASE_URL"], prefix: "kilocode/", live: true, local: false,
@@ -437,6 +450,9 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("fpt/DeepSeek-V4-Flash", "DeepSeek V4 Flash (FPT)", "fpt", "Fast · marketplace"),
     m("fpt/GLM-5.2", "GLM-5.2 (FPT)", "fpt", "Powerful · marketplace"),
 
+    // ── Cloudflare Workers AI ────────────────────────────────────────────
+    m("cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast", "Llama 3.3 70B (Cloudflare)", "cloudflare", "Fast · Workers AI"),
+
     // ── BytePlus ModelArk ────────────────────────────────────────────────
     m("byteplus/deepseek-v4-flash-ga-260731", "DeepSeek V4 Flash GA", "byteplus", "Fast · GA build"),
     m("byteplus/deepseek-v4-pro-ga-260813", "DeepSeek V4 Pro GA", "byteplus", "Powerful · GA build"),
@@ -457,8 +473,22 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("gmi/deepseek-ai/deepseek-r1", "DeepSeek R1 (GMI)", "gmi", "Reasoning · direct"),
     m("gmi/deepseek-ai/deepseek-v3", "DeepSeek V3 (GMI)", "gmi", "Powerful · direct"),
 
-    // ── Kilo Code ────────────────────────────────────────────────────────
-    m("kilocode/auto", "Kilo Auto", "kilocode", "Auto-routed"),
+    // ── Kilo Code (verified live 2026-11-28) ─────────────────────────────
+    m("kilocode/kilo-auto/free", "Kilo Auto Free", "kilocode", "Free · auto-routed"),
+    m("kilocode/nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B (Kilo free)", "kilocode", "Powerful · free · 1M"),
+    m("kilocode/nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Kilo free)", "kilocode", "Vision · free"),
+    m("kilocode/nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (Kilo free)", "kilocode", "Fast · free · 1M"),
+    m("kilocode/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "Nemotron 3 Nano Omni 30B (Kilo free)", "kilocode", "Reasoning · omni · free"),
+    m("kilocode/baidu/ernie-5.5-flash-preview:free", "ERNIE 5.5 Flash Preview (Kilo free)", "kilocode", "Fast · free"),
+    m("kilocode/liquid/lfm-3-1.7b:free", "LiquidAI LFM3 1.7B (Kilo free)", "kilocode", "Fast · free"),
+    m("kilocode/particle-ai/particle-1:free", "Particle-1 (Kilo free)", "kilocode", "Agentic · free"),
+    m("kilocode/recursive/flint-v1.0:free", "Recursive Flint 1.0 (Kilo free)", "kilocode", "Code · free"),
+    m("kilocode/reflection/beam-free", "Reflection Beam 1.0 (Kilo free)", "kilocode", "Fast · free"),
+    m("kilocode/openrouter/free", "OpenRouter Free Router (via Kilo)", "kilocode", "Free · auto-routed"),
+    m("kilocode/kilo-auto/balanced", "Kilo Auto Balanced", "kilocode", "Balanced · auto-routed"),
+    m("kilocode/kilo-auto/frontier", "Kilo Auto Frontier", "kilocode", "Powerful · auto-routed"),
+    m("kilocode/kilo-auto/efficient", "Kilo Auto Efficient", "kilocode", "Fast · auto-routed"),
+    m("kilocode/auto", "Kilo Auto (alias → Free)", "kilocode", "Free · auto-routed"),
 
     // ── Alibaba Cloud Coding Plan ────────────────────────────────────────
     m("alibaba/qwen3-coder-plus", "Qwen3 Coder Plus (Alibaba Plan)", "alibaba", "Powerful · Coding Tier"),
@@ -491,6 +521,11 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("nebius/meta-llama/Meta-Llama-3.3-70B-Instruct", "Llama 3.3 70B (Nebius)", "nebius", "Fast · 128k"),
     m("nebius/deepseek-ai/DeepSeek-R1", "DeepSeek R1 (Nebius)", "nebius", "Reasoning"),
     m("nebius/Qwen/Qwen2.5-Coder-32B-Instruct", "Qwen 2.5 Coder 32B (Nebius)", "nebius", "Code · 32k"),
+
+    // ── Meta AI (Llama API) ──────────────────────────────────────────────
+    m("meta/Llama-4-Maverick-17B-128E-Instruct-FP8", "Llama 4 Maverick (Meta AI)", "meta", "Flagship · MoE"),
+    m("meta/Llama-4-Scout-17B-16E-Instruct-FP8", "Llama 4 Scout (Meta AI)", "meta", "Fast · long context"),
+    m("meta/Llama-3.3-70B-Instruct", "Llama 3.3 70B (Meta AI)", "meta", "Fast · 128k"),
 
     // ── OpenRouter (offline fallback — refresh live for the full catalogue) ─
     m("openrouter/free", "OpenRouter Free Router", "openrouter", "Free · auto-routed"),
@@ -664,6 +699,21 @@ pub fn supports_images(model_id: &str) -> bool {
         }
         "xai" => id.contains("vision") || id.contains("grok-3") || id.contains("grok-4"),
         "openrouter" => true,
+        "kilocode" => [
+            "vision",
+            "-vl",
+            "vl-",
+            "multimodal",
+            "omni",
+            "gemini",
+            "claude",
+            "gpt-4o",
+            "gpt-4.1",
+            "gpt-5",
+            "pixtral",
+        ]
+        .iter()
+        .any(|p| id.contains(p)),
         "zhipu" => id.contains("glm-5") || id.contains("glm-4v") || id.contains("vision"),
         _ => [
             "vision",
@@ -742,11 +792,11 @@ fn enrich(id: String, fallback_name: String, family: &str, speed: &str, free: bo
     }
 }
 
-/// First configured API key for a provider (any of its env names).
+/// First configured API key for a provider (any of its env names, pool-aware).
 pub fn api_key_for(spec: &ProviderSpec) -> Option<String> {
     spec.env_keys
         .iter()
-        .find_map(|name| load_api_key_named(name))
+        .find_map(|name| crate::keypool::select_key_for_env(name))
 }
 
 /// True when a provider can be called right now.
@@ -757,7 +807,7 @@ pub fn is_configured(spec: &ProviderSpec) -> bool {
     api_key_for(spec).is_some()
 }
 
-/// Human-readable key status for the factory row.
+/// Human-readable key status for the factory row (static short version).
 pub fn key_status(spec: &ProviderSpec) -> &'static str {
     if spec.local {
         "local server"
@@ -768,6 +818,36 @@ pub fn key_status(spec: &ProviderSpec) -> &'static str {
     } else {
         "no key"
     }
+}
+
+/// Pool-aware status badge showing multi-account capacity (e.g. `4/4 keys · 4x`).
+pub fn key_status_label(spec: &ProviderSpec) -> String {
+    if spec.local {
+        return "local server".to_string();
+    }
+    if spec.env_keys.is_empty() {
+        return "no key needed".to_string();
+    }
+    for env_name in spec.env_keys {
+        let sum = crate::keypool::pool_summary_for_env(env_name);
+        if sum.total_configured > 0 {
+            return if sum.total_configured > 1 {
+                if sum.healthy_count == sum.total_configured {
+                    format!(
+                        "{}/{} keys · {}x",
+                        sum.healthy_count, sum.total_configured, sum.total_configured
+                    )
+                } else {
+                    format!("{}/{} ready", sum.healthy_count, sum.total_configured)
+                }
+            } else if sum.healthy_count == 1 {
+                "1 key ready".to_string()
+            } else {
+                "0/1 (limit hit)".to_string()
+            };
+        }
+    }
+    "no key".to_string()
 }
 
 /// Plan options (Coding Plan vs PAYG API Plan) for a provider so the setup UI
@@ -930,6 +1010,26 @@ pub fn plans_for(provider_id: &str) -> Vec<ProviderPlan> {
                 prefix: "minimax/",
             },
         ],
+        "kilocode" => vec![
+            ProviderPlan {
+                id: "kilocode-openrouter",
+                label: "Kilo Code Gateway (Free + OpenRouter)",
+                desc: "Default Kilo OpenRouter-compatible gateway (api.kilocode.ai/api/openrouter)",
+                base_url: "https://api.kilocode.ai/api/openrouter",
+                api_key_env: "KILOCODE_API_KEY",
+                base_url_env: "KILOCODE_BASE_URL",
+                prefix: "kilocode/",
+            },
+            ProviderPlan {
+                id: "kilocode-universal",
+                label: "Kilo AI Universal Gateway",
+                desc: "Direct Kilo v1 gateway (ai-gateway.kilo.ai/api/v1)",
+                base_url: "https://ai-gateway.kilo.ai/api/v1",
+                api_key_env: "KILOCODE_API_KEY",
+                base_url_env: "KILOCODE_BASE_URL",
+                prefix: "kilocode/",
+            },
+        ],
         "aura-local" => vec![
             ProviderPlan {
                 id: "aura-local-lmstudio",
@@ -1079,7 +1179,7 @@ async fn fetch_live_inner(
     spec: &ProviderSpec,
 ) -> Result<Vec<ModelInfo>, String> {
     let key = api_key_for(spec);
-    if !spec.local && spec.id != "openrouter" && key.is_none() {
+    if !spec.local && !matches!(spec.id, "openrouter" | "kilocode") && key.is_none() {
         return Err("add an API key for this provider first".into());
     }
 
@@ -1136,12 +1236,24 @@ async fn fetch_openai_endpoint(
     if base.is_empty() {
         return Err("no endpoint configured".into());
     }
+    // ── Live-fetch helpers (multi-key aware) ────────────────────────────────
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let mut req = http.get(url);
-    if let Some(key) = key {
-        req = req.bearer_auth(key);
+    let send_once = |bearer: Option<&str>| {
+        let mut req = http.get(&url);
+        if let Some(k) = bearer.filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(k.trim());
+        }
+        req.send()
+    };
+    let mut resp = send_once(key).await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success()
+        && matches!(resp.status().as_u16(), 401 | 403)
+        && matches!(family, "kilocode" | "openrouter")
+        && key.is_some()
+    {
+        // Public OpenRouter/Kilo catalogs work unauthenticated even if an old key expired.
+        resp = send_once(None).await.map_err(|e| e.to_string())?;
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -1164,6 +1276,9 @@ async fn fetch_openai_endpoint(
             {
                 return None;
             }
+            if family == "kilocode" && id.to_ascii_lowercase().contains("lyria") {
+                return None;
+            }
             let is_local = matches!(family, "lmstudio" | "aura-local" | "ollama");
             let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
             let free = is_local
@@ -1174,7 +1289,9 @@ async fn fetch_openai_endpoint(
                     .map(|p| p == "0")
                     .unwrap_or(false)
                 || id.ends_with(":free")
-                || id.ends_with("-free");
+                || id.ends_with("-free")
+                || id == "kilo-auto/free"
+                || id == "openrouter/free";
             let full_id = if prefix.is_empty() || id.starts_with(prefix) {
                 id.to_string()
             } else {
@@ -1189,7 +1306,15 @@ async fn fetch_openai_endpoint(
             ))
         })
         .collect();
-    out.sort_by_key(|m| m.id.to_lowercase());
+    if family == "kilocode" {
+        out.sort_by(|a, b| {
+            b.free
+                .cmp(&a.free)
+                .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+        });
+    } else {
+        out.sort_by_key(|m| m.id.to_lowercase());
+    }
     out.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
     if out.is_empty() {
         return Err("provider returned an empty model list".into());

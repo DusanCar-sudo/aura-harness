@@ -241,53 +241,412 @@ fn to_google_tool(t: &ToolDef) -> Value {
     json!({
         "name": t.name,
         "description": t.description,
-        "parameters": sanitize_google_schema(&t.parameters),
+        "parameters": sanitize_google_parameters(&t.parameters),
     })
 }
 
-/// Clean JSON Schema down to the subset Gemini `v1beta` `Schema` accepts
-/// (drops `$schema`, `additionalProperties`, `default`, numeric constraints, and
-/// empty `properties: {}` objects that trigger HTTP 400).
+/// Sanitize top-level tool `parameters` for Gemini / Vertex `Schema` proto.
+pub(crate) fn sanitize_google_parameters(v: &Value) -> Value {
+    let mut params = sanitize_google_schema(v);
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("type".into(), Value::String("object".into()));
+    } else {
+        params = json!({ "type": "object" });
+    }
+    params
+}
+
+/// Clean JSON Schema down to the strict subset Gemini `v1beta` `Schema` accepts:
+/// - `type` must be a single scalar string (flattens nullable arrays like
+///   `["string", "null"]` into `"string"` + `"nullable": true` and unwraps
+///   `anyOf`/`oneOf`/`allOf`).
+/// - `enum` must only contain `string` values AND only on `type: "string"`
+///   (numeric/boolean enums are documented in `description` and stripped from
+///   `enum` so Gemini neither throws `TYPE_STRING` nor `only allowed for STRING`).
+/// - Drops unsupported keywords (`$schema`, `additionalProperties`, `default`,
+///   numeric bounds, empty `properties: {}`, non-Gemini string formats, and
+///   `required` keys missing from `properties`).
 fn sanitize_google_schema(v: &Value) -> Value {
-    let Some(obj) = v.as_object() else {
+    let Some(raw) = v.as_object() else {
         return json!({ "type": "object" });
     };
-    const ALLOWED: &[&str] = &[
-        "type",
-        "format",
-        "description",
-        "nullable",
-        "enum",
-        "items",
-        "properties",
-        "required",
-        "minItems",
-        "maxItems",
-    ];
-    let mut out = serde_json::Map::new();
-    for (k, val) in obj {
-        if !ALLOWED.contains(&k.as_str()) {
-            continue;
+
+    // Unwrap `allOf` by merging subschema keys cleanly when no direct type/properties exist.
+    let mut merged;
+    let obj = if let Some(Value::Array(all_of)) = raw.get("allOf") {
+        merged = raw.clone();
+        merged.remove("allOf");
+        merge_all_of(&mut merged, all_of);
+        &merged
+    } else {
+        raw
+    };
+
+    let mut nullable = obj.get("nullable").and_then(Value::as_bool).unwrap_or(false);
+    let mut desc_notes: Vec<String> = Vec::new();
+    let mut base_desc = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // Resolve `type`: scalar string OR array like `["string", "null"]`.
+    let (mut resolved_type, type_was_array) = match obj.get("type") {
+        Some(Value::String(s)) => normalize_scalar_type(s, &mut nullable),
+        Some(Value::Array(arr)) => {
+            (pick_type_from_array(arr, &mut nullable, &mut desc_notes), true)
         }
-        if k == "properties" {
-            if let Some(props) = val.as_object() {
-                if !props.is_empty() {
-                    let cleaned: serde_json::Map<String, Value> = props
-                        .iter()
-                        .map(|(pk, pv)| (pk.clone(), sanitize_google_schema(pv)))
-                        .collect();
-                    out.insert(k.clone(), Value::Object(cleaned));
+        _ => (None, false),
+    };
+
+    // If `anyOf` / `oneOf` provides the actual schema (e.g. Pydantic `str | None`),
+    // unwrap the first non-null variant cleanly rather than defaulting to `object`.
+    let has_props = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|p| !p.is_empty());
+    if resolved_type.is_none() && !has_props {
+        for comb_key in ["anyOf", "oneOf"] {
+            if let Some(Value::Array(variants)) = obj.get(comb_key) {
+                if let Some(unwrapped) =
+                    unwrap_union_variant(variants, &mut nullable, base_desc.as_deref())
+                {
+                    return unwrapped;
                 }
             }
-        } else if k == "items" {
-            out.insert(k.clone(), sanitize_google_schema(val));
-        } else {
-            out.insert(k.clone(), val.clone());
         }
     }
-    out.entry("type")
-        .or_insert_with(|| Value::String("object".into()));
+
+    // Handle `const` when no explicit `type` or `enum` is present.
+    let mut synth_string_enum: Option<Vec<Value>> = None;
+    if let Some(const_val) = obj.get("const") {
+        match const_val {
+            Value::String(s) => {
+                if resolved_type.is_none() {
+                    resolved_type = Some("string");
+                }
+                if resolved_type == Some("string") {
+                    synth_string_enum = Some(vec![Value::String(s.clone())]);
+                } else {
+                    desc_notes.push(format!("fixed value: {s}"));
+                }
+            }
+            Value::Number(n) => {
+                if resolved_type.is_none() {
+                    resolved_type = Some(if n.is_i64() || n.is_u64() {
+                        "integer"
+                    } else {
+                        "number"
+                    });
+                }
+                desc_notes.push(format!("fixed value: {n}"));
+            }
+            Value::Bool(b) => {
+                if resolved_type.is_none() {
+                    resolved_type = Some("boolean");
+                }
+                desc_notes.push(format!("fixed value: {b}"));
+            }
+            _ => {}
+        }
+    }
+
+    // Infer implicit `type` when missing in malformed/partial schemas.
+    if resolved_type.is_none() {
+        if has_props {
+            resolved_type = Some("object");
+        } else if obj.contains_key("items") {
+            resolved_type = Some("array");
+        } else if let Some(Value::Array(vals)) = obj.get("enum") {
+            resolved_type = Some(infer_enum_type(vals, &mut nullable));
+        } else if type_was_array || nullable {
+            resolved_type = Some("string");
+        }
+    }
+    let final_type = resolved_type.unwrap_or("object");
+
+    let mut out = serde_json::Map::new();
+    out.insert("type".into(), Value::String(final_type.into()));
+    if nullable {
+        out.insert("nullable".into(), Value::Bool(true));
+    }
+
+    // Properties (only emitted when non-empty).
+    let mut prop_keys: Vec<String> = Vec::new();
+    if let Some(Value::Object(props)) = obj.get("properties") {
+        if !props.is_empty() {
+            let mut cleaned = serde_json::Map::new();
+            for (pk, pv) in props {
+                prop_keys.push(pk.clone());
+                cleaned.insert(pk.clone(), sanitize_google_schema(pv));
+            }
+            out.insert("properties".into(), Value::Object(cleaned));
+        }
+    }
+
+    // `required`: keep only keys that actually exist inside emitted `properties`.
+    if !prop_keys.is_empty() {
+        if let Some(Value::Array(req)) = obj.get("required") {
+            let filtered: Vec<Value> = req
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|k| prop_keys.iter().any(|p| p == k))
+                .map(|k| Value::String(k.to_string()))
+                .collect();
+            if !filtered.is_empty() {
+                out.insert("required".into(), Value::Array(filtered));
+            }
+        }
+    }
+
+    // `items` (required by Gemini when `type == "array"`).
+    if let Some(items_val) = obj.get("items") {
+        let fixed_items = sanitize_google_items(items_val);
+        out.insert("items".into(), fixed_items);
+    } else if final_type == "array" {
+        out.insert("items".into(), json!({ "type": "string" }));
+    }
+
+    if final_type == "array" {
+        if let Some(min_i) = obj.get("minItems").and_then(Value::as_u64) {
+            out.insert("minItems".into(), json!(min_i));
+        }
+        if let Some(max_i) = obj.get("maxItems").and_then(Value::as_u64) {
+            out.insert("maxItems".into(), json!(max_i));
+        }
+    }
+
+    // `enum`: Gemini only permits string items AND only when `type == "string"`.
+    if let Some(Value::Array(raw_enum)) = obj.get("enum") {
+        let mut string_vals = Vec::new();
+        let mut raw_labels = Vec::new();
+        for item in raw_enum {
+            if item.is_null() {
+                out.insert("nullable".into(), Value::Bool(true));
+                continue;
+            }
+            let s = match item {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if !raw_labels.contains(&s) {
+                raw_labels.push(s.clone());
+                string_vals.push(Value::String(s));
+            }
+        }
+        if !string_vals.is_empty() {
+            if final_type == "string" {
+                out.insert("enum".into(), Value::Array(string_vals));
+            } else {
+                desc_notes.push(format!("allowed values: {}", raw_labels.join(", ")));
+            }
+        }
+    } else if let Some(vals) = synth_string_enum {
+        out.insert("enum".into(), Value::Array(vals));
+    }
+
+    // `format`: Gemini `STRING` only accepts `"enum"` or `"date-time"`.
+    if let Some(Value::String(fmt)) = obj.get("format") {
+        let f = fmt.trim();
+        let supported = match final_type {
+            "string" => matches!(f, "enum" | "date-time"),
+            "integer" => matches!(f, "int32" | "int64"),
+            "number" => matches!(f, "float" | "double"),
+            _ => false,
+        };
+        if supported {
+            out.insert("format".into(), Value::String(f.to_string()));
+        } else if !f.is_empty() {
+            desc_notes.push(format!("format: {f}"));
+        }
+    }
+
+    if !desc_notes.is_empty() {
+        let extra = desc_notes.join("; ");
+        base_desc = Some(match base_desc {
+            Some(existing) if !existing.contains(&extra) => format!("{existing} ({extra})"),
+            Some(existing) => existing,
+            None => extra,
+        });
+    }
+    if let Some(desc) = base_desc {
+        out.insert("description".into(), Value::String(desc));
+    }
+
     Value::Object(out)
+}
+
+fn normalize_scalar_type(s: &str, nullable: &mut bool) -> (Option<&'static str>, bool) {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "string" => (Some("string"), false),
+        "number" => (Some("number"), false),
+        "integer" => (Some("integer"), false),
+        "boolean" => (Some("boolean"), false),
+        "array" => (Some("array"), false),
+        "object" => (Some("object"), false),
+        "null" => {
+            *nullable = true;
+            (None, false)
+        }
+        _ => (Some("string"), false),
+    }
+}
+
+fn pick_type_from_array(
+    arr: &[Value],
+    nullable: &mut bool,
+    notes: &mut Vec<String>,
+) -> Option<&'static str> {
+    let mut non_null: Vec<&'static str> = Vec::new();
+    for v in arr {
+        if let Some(s) = v.as_str() {
+            if s.eq_ignore_ascii_case("null") {
+                *nullable = true;
+                continue;
+            }
+            let (norm, _) = normalize_scalar_type(s, nullable);
+            if let Some(ty) = norm {
+                if !non_null.contains(&ty) {
+                    non_null.push(ty);
+                }
+            }
+        }
+    }
+    if non_null.len() > 1 {
+        notes.push(format!("accepts: {}", non_null.join(" | ")));
+        // Prefer string if both string and numeric appear, else first listed type.
+        if non_null.contains(&"string") {
+            return Some("string");
+        }
+    }
+    non_null.into_iter().next()
+}
+
+fn infer_enum_type(vals: &[Value], nullable: &mut bool) -> &'static str {
+    let mut saw_str = false;
+    let mut saw_int = false;
+    let mut saw_float = false;
+    let mut saw_bool = false;
+    for v in vals {
+        match v {
+            Value::Null => *nullable = true,
+            Value::String(_) => saw_str = true,
+            Value::Number(n) => {
+                if n.is_i64() || n.is_u64() {
+                    saw_int = true;
+                } else {
+                    saw_float = true;
+                }
+            }
+            Value::Bool(_) => saw_bool = true,
+            _ => saw_str = true,
+        }
+    }
+    if saw_str {
+        "string"
+    } else if saw_float {
+        "number"
+    } else if saw_int {
+        "integer"
+    } else if saw_bool {
+        "boolean"
+    } else {
+        "string"
+    }
+}
+
+fn sanitize_google_items(items_val: &Value) -> Value {
+    match items_val {
+        Value::Object(_) => sanitize_google_schema(items_val),
+        Value::Array(arr) => arr
+            .iter()
+            .find(|v| v.is_object())
+            .map(sanitize_google_schema)
+            .unwrap_or_else(|| json!({ "type": "string" })),
+        _ => json!({ "type": "string" }),
+    }
+}
+
+fn is_null_schema(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("null"))
+}
+
+fn unwrap_union_variant(
+    variants: &[Value],
+    nullable: &mut bool,
+    parent_desc: Option<&str>,
+) -> Option<Value> {
+    let mut non_null = Vec::new();
+    for v in variants {
+        if is_null_schema(v) {
+            *nullable = true;
+        } else if v.is_object() {
+            non_null.push(v);
+        }
+    }
+    let primary = non_null.first().copied()?;
+    let mut sanitized = sanitize_google_schema(primary);
+    if let Some(obj) = sanitized.as_object_mut() {
+        if *nullable {
+            obj.insert("nullable".into(), Value::Bool(true));
+        }
+        if let Some(pd) = parent_desc {
+            if !obj.contains_key("description") {
+                obj.insert("description".into(), Value::String(pd.to_string()));
+            }
+        }
+    }
+    Some(sanitized)
+}
+
+fn merge_all_of(target: &mut serde_json::Map<String, Value>, all_of: &[Value]) {
+    let mut merged_props = target
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut merged_req: Vec<Value> = target
+        .get("required")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    for sub in all_of {
+        let Some(sub_obj) = sub.as_object() else {
+            continue;
+        };
+        if let Some(Value::Object(props)) = sub_obj.get("properties") {
+            for (k, v) in props {
+                merged_props.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(Value::Array(req)) = sub_obj.get("required") {
+            for r in req {
+                if !merged_req.contains(r) {
+                    merged_req.push(r.clone());
+                }
+            }
+        }
+        for key in ["type", "description", "items", "enum", "format", "nullable"] {
+            if !target.contains_key(key) {
+                if let Some(v) = sub_obj.get(key) {
+                    target.insert(key.into(), v.clone());
+                }
+            }
+        }
+    }
+    if !merged_props.is_empty() {
+        target.insert("properties".into(), Value::Object(merged_props));
+    }
+    if !merged_req.is_empty() {
+        target.insert("required".into(), Value::Array(merged_req));
+    }
 }
 
 #[derive(Default)]
@@ -473,6 +832,102 @@ mod tests {
         let decl = &body["tools"][0]["functionDeclarations"][0];
         assert!(decl["parameters"].get("additionalProperties").is_none());
         assert!(decl["parameters"]["properties"]["limit"].get("minimum").is_none());
+    }
+
+    #[test]
+    fn google_schema_sanitizes_type_arrays_numeric_enums_unions_and_formats() {
+        let complex = ToolDef {
+            name: "complex_mcp_tool".into(),
+            description: "Complex MCP schema".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["query", "scales", "missing_field"],
+                "properties": {
+                    "query": {
+                        "type": ["string", "null"],
+                        "format": "uri",
+                        "description": "Target URL"
+                    },
+                    "scales": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer",
+                            "enum": [50, 75, 100],
+                            "description": "Zoom percentage"
+                        }
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["fast", 2, null]
+                    },
+                    "optional_note": {
+                        "description": "Optional note",
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "null" }
+                        ]
+                    },
+                    "nested": {
+                        "type": "object",
+                        "properties": {
+                            "rows": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "flag": { "type": ["boolean", "null"] },
+                                        "when": { "type": "string", "format": "date-time" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        };
+
+        let body = build_google_body(
+            &[Message::user("hi")],
+            &ChatOptions {
+                tools: vec![complex],
+                ..Default::default()
+            },
+        );
+        let p = &body["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert_eq!(p["type"], "object");
+
+        // `type: ["string", "null"]` collapses to scalar string + nullable: true.
+        assert_eq!(p["properties"]["query"]["type"], "string");
+        assert_eq!(p["properties"]["query"]["nullable"], true);
+        // Unsupported string format `uri` is stripped so Gemini doesn't reject it.
+        assert!(p["properties"]["query"].get("format").is_none());
+
+        // `enum: [50, 75, 100]` on integer items moves to description; `enum` is removed.
+        let scale_items = &p["properties"]["scales"]["items"];
+        assert_eq!(scale_items["type"], "integer");
+        assert!(scale_items.get("enum").is_none());
+        assert!(scale_items["description"]
+            .as_str()
+            .unwrap()
+            .contains("50, 75, 100"));
+
+        // String enum keeps only non-null stringified items.
+        assert_eq!(p["properties"]["mode"]["enum"], json!(["fast", "2"]));
+        assert_eq!(p["properties"]["mode"]["nullable"], true);
+
+        // `anyOf: [{type: string}, {type: null}]` unwraps cleanly instead of becoming `object`.
+        assert_eq!(p["properties"]["optional_note"]["type"], "string");
+        assert_eq!(p["properties"]["optional_note"]["nullable"], true);
+        assert_eq!(p["properties"]["optional_note"]["description"], "Optional note");
+
+        // Deeply nested `["boolean", "null"]` collapses cleanly; valid `date-time` format stays.
+        let nested_row_props = &p["properties"]["nested"]["properties"]["rows"]["items"]["properties"];
+        assert_eq!(nested_row_props["flag"]["type"], "boolean");
+        assert_eq!(nested_row_props["flag"]["nullable"], true);
+        assert_eq!(nested_row_props["when"]["format"], "date-time");
+
+        // Orphan required keys not present in `properties` are stripped.
+        assert_eq!(p["required"], json!(["query", "scales"]));
     }
 
     #[test]

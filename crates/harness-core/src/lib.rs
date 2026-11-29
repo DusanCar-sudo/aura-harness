@@ -7,6 +7,7 @@ pub mod cmdtool;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod keypool;
 pub mod mcp;
 pub mod models;
 pub mod online;

@@ -172,13 +172,17 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
-/// Coerce a provider-supplied schema into what the API demands.
+/// Coerce a provider-supplied schema into strict OpenAI / Moonshot / Anthropic
+/// compatible JSON Schema.
 ///
-/// The API rejects anything that is not a JSON Schema object of
-/// `type: "object"` — an empty `[cmd.x] schema` table or an MCP server that
-/// omits `type` both produce a 400 otherwise.
+/// Strict validators (notably Moonshot/Kimi, often hit directly or via
+/// `openrouter/free`) reject:
+/// - non-object root schemas or roots missing `type: "object"` / `properties`
+/// - Draft-07 tuple `items: [{...}, {...}]` arrays ("items must be an object")
+/// - Draft 2020-12 `prefixItems` + `items: false` booleans
+/// - boolean subschemas (`true` / `false`) inside `properties` or combinators
 pub fn normalize_parameters(value: Value) -> Value {
-    match value {
+    match sanitize_schema_node(value) {
         Value::Object(mut map) => {
             map.entry("type")
                 .or_insert_with(|| Value::String("object".into()));
@@ -187,6 +191,98 @@ pub fn normalize_parameters(value: Value) -> Value {
         }
         _ => json!({"type": "object", "properties": {}}),
     }
+}
+
+fn collapse_tuple_items(arr: Vec<Value>) -> Value {
+    let cleaned: Vec<Value> = arr
+        .into_iter()
+        .map(sanitize_schema_node)
+        .filter(|v| v.is_object())
+        .collect();
+    if cleaned.is_empty() {
+        return json!({"type": "string"});
+    }
+    let first = &cleaned[0];
+    if cleaned.iter().all(|item| item == first) {
+        return first.clone();
+    }
+    let mut unique = Vec::new();
+    for item in cleaned {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    json!({ "anyOf": unique })
+}
+
+fn sanitize_schema_node(value: Value) -> Value {
+    let Value::Object(mut map) = value else {
+        return json!({});
+    };
+
+    // Convert Draft 2020-12 `prefixItems: [...]` (+ optional `items: false`) into
+    // a single object `items` schema so Moonshot/OpenAI never see tuple arrays or booleans.
+    if let Some(prefix) = map.remove("prefixItems") {
+        if let Value::Array(arr) = prefix {
+            let len = arr.len();
+            if len > 0 && matches!(map.get("items"), Some(Value::Bool(false))) {
+                map.entry("minItems").or_insert_with(|| json!(len));
+                map.entry("maxItems").or_insert_with(|| json!(len));
+            }
+            let collapsed = collapse_tuple_items(arr);
+            if !matches!(map.get("items"), Some(Value::Object(_))) {
+                map.insert("items".into(), collapsed);
+            }
+        }
+    }
+
+    if let Some(items) = map.remove("items") {
+        let fixed_items = match items {
+            Value::Object(_) => sanitize_schema_node(items),
+            Value::Array(arr) => {
+                let len = arr.len();
+                if len > 0 {
+                    map.entry("minItems").or_insert_with(|| json!(len));
+                    map.entry("maxItems").or_insert_with(|| json!(len));
+                }
+                collapse_tuple_items(arr)
+            }
+            _ => json!({"type": "string"}),
+        };
+        map.insert("items".into(), fixed_items);
+    } else if map.get("type").and_then(Value::as_str) == Some("array") {
+        map.insert("items".into(), json!({"type": "string"}));
+    }
+
+    for dict_key in ["properties", "patternProperties", "$defs", "definitions"] {
+        if let Some(Value::Object(props)) = map.remove(dict_key) {
+            let cleaned = props
+                .into_iter()
+                .map(|(k, v)| (k, sanitize_schema_node(v)))
+                .collect();
+            map.insert(dict_key.into(), Value::Object(cleaned));
+        }
+    }
+
+    for list_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(variants)) = map.remove(list_key) {
+            let cleaned: Vec<Value> = variants.into_iter().map(sanitize_schema_node).collect();
+            map.insert(list_key.into(), Value::Array(cleaned));
+        }
+    }
+
+    if let Some(not_schema) = map.remove("not") {
+        map.insert("not".into(), sanitize_schema_node(not_schema));
+    }
+
+    if let Some(Value::Object(ap)) = map.get("additionalProperties").cloned() {
+        map.insert(
+            "additionalProperties".into(),
+            sanitize_schema_node(Value::Object(ap)),
+        );
+    }
+
+    Value::Object(map)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -377,6 +473,7 @@ fn build_body(messages: &[Message], opts: &ChatOptions) -> Value {
         };
         serde_json::json!({ "type": kind })
     };
+    let is_gemini = model.to_ascii_lowercase().contains("gemini");
     let tools = if opts.tools.is_empty() {
         None
     } else {
@@ -384,12 +481,17 @@ fn build_body(messages: &[Message], opts: &ChatOptions) -> Value {
             opts.tools
                 .iter()
                 .map(|t| {
+                    let params = if is_gemini {
+                        crate::provider::google::sanitize_google_parameters(&t.parameters)
+                    } else {
+                        t.parameters.clone()
+                    };
                     serde_json::json!({
                         "type": "function",
                         "function": {
                             "name": t.name,
                             "description": t.description,
-                            "parameters": t.parameters,
+                            "parameters": params,
                         }
                     })
                 })
@@ -415,6 +517,62 @@ fn build_body(messages: &[Message], opts: &ChatOptions) -> Value {
         body["thinking"] = thinking;
     }
     body
+}
+
+const HEALABLE_PARAMS: &[&str] = &[
+    "thinking",
+    "reasoning_effort",
+    "stream_options",
+    "presence_penalty",
+    "frequency_penalty",
+    "temperature",
+    "top_p",
+];
+
+fn extract_rejected_param(
+    body: &serde_json::Map<String, serde_json::Value>,
+    msg: &str,
+) -> Option<&'static str> {
+    let lower = msg.to_ascii_lowercase();
+    HEALABLE_PARAMS
+        .iter()
+        .copied()
+        .find(|p| body.contains_key(*p) && lower.contains(p))
+}
+
+/// Hint for HTTP 401 failures when the stored credential is visibly malformed or
+/// belongs to another provider. Never logs or embeds any part of the key itself.
+pub fn auth_error_hint(model: Option<&str>, api_key: &str) -> Option<&'static str> {
+    if api_key.is_empty() {
+        return None;
+    }
+    let trimmed = api_key.trim();
+    if trimmed != api_key || trimmed.chars().any(char::is_whitespace) {
+        return Some(
+            "stored key contains whitespace (looks like pasted prose rather than an API token) — replace it in Model Factory or ~/.aura/keys.json",
+        );
+    }
+    let wrong: &[(&str, &str)] = &[
+        ("sk-or-v1-", "an OpenRouter key"),
+        ("sk-or-", "an OpenRouter key"),
+        ("sk-ant-", "an Anthropic key"),
+        ("gsk_", "a Groq key"),
+        ("r8_", "a Replicate key"),
+        ("AIza", "a Google API key"),
+    ];
+    let hit = wrong.iter().find(|(p, _)| trimmed.starts_with(p))?;
+    let is_openrouter = model.is_some_and(|m| m.starts_with("openrouter/"));
+    if hit.1.contains("OpenRouter") && is_openrouter {
+        return None;
+    }
+    Some(match hit.1 {
+        "an OpenRouter key" => "stored key is an OpenRouter key saved into another provider's slot",
+        "an Anthropic key" => "stored key is an Anthropic key saved into another provider's slot",
+        "a Groq key" => "stored key is a Groq key saved into another provider's slot",
+        "a Replicate key" => "stored key is a Replicate key saved into another provider's slot",
+        "a Google API key" => "stored key is a Google API key saved into another provider's slot",
+        _ => "stored key belongs to a different provider",
+    })
 }
 
 /// Kick off a streamed completion. Returns a receiver of events; errors are
@@ -446,44 +604,62 @@ pub fn stream_chat(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(256);
     let api_key = api_key.to_string();
     tokio::spawn(async move {
-        let body = build_body(&messages, &opts);
+        let mut body = build_body(&messages, &opts);
         let base = opts.base_url.clone().unwrap_or_else(|| API_BASE.to_string());
-        // A server may accept the connection and then never send response
-        // headers. The body-stream timeout below cannot see that, so the
-        // request itself needs the same deadline or the turn hangs forever
-        // with the UI stuck on "Working…".
-        let mut req = http
-            .post(format!("{}/chat/completions", base.trim_end_matches('/')))
-            .json(&body);
-        if !api_key.is_empty() && api_key != "local" && api_key != "custom" {
-            req = req.bearer_auth(api_key);
-        }
-        let resp = timeout(STREAM_IDLE_TIMEOUT, req.send()).await;
-        let resp = match resp {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                let _ = tx.send(Err(Error::Http(e))).await;
-                return;
-            }
-            Err(_elapsed) => {
-                let _ = tx
-                    .send(Err(Error::Api {
-                        status: 0,
-                        message: format!(
-                            "no response after {}s — server stalled, request dropped",
-                            STREAM_IDLE_TIMEOUT.as_secs()
-                        ),
-                    }))
-                    .await;
+        let endpoint = format!("{}/chat/completions", base.trim_end_matches('/'));
+        let resp = {
+            let mut attempt = 0usize;
+            loop {
+                // A server may accept the connection and then never send response
+                // headers. The body-stream timeout below cannot see that, so the
+                // request itself needs the same deadline or the turn hangs forever
+                // with the UI stuck on "Working…".
+                let mut req = http.post(&endpoint).json(&body);
+                if !api_key.is_empty() && api_key != "local" && api_key != "custom" {
+                    req = req.bearer_auth(&api_key);
+                }
+                let r = match timeout(STREAM_IDLE_TIMEOUT, req.send()).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(Error::Http(e))).await;
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        let _ = tx
+                            .send(Err(Error::Api {
+                                status: 0,
+                                message: format!(
+                                    "no response after {}s — server stalled, request dropped",
+                                    STREAM_IDLE_TIMEOUT.as_secs()
+                                ),
+                            }))
+                            .await;
+                        return;
+                    }
+                };
+                if r.status().is_success() {
+                    break r;
+                }
+                let status = r.status().as_u16();
+                let mut message = r.text().await.unwrap_or_default();
+                if status == 400 && attempt < HEALABLE_PARAMS.len() {
+                    if let Some(obj) = body.as_object_mut() {
+                        if let Some(param) = extract_rejected_param(obj, &message) {
+                            obj.remove(param);
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                }
+                if status == 401 {
+                    if let Some(hint) = auth_error_hint(opts.model_name.as_deref(), &api_key) {
+                        message = format!("{message} ({hint})");
+                    }
+                }
+                let _ = tx.send(Err(Error::Api { status, message })).await;
                 return;
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let message = resp.text().await.unwrap_or_default();
-            let _ = tx.send(Err(Error::Api { status, message })).await;
-            return;
-        }
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         loop {
@@ -771,6 +947,54 @@ mod tests {
     }
 
     #[test]
+    fn tuple_and_boolean_items_become_moonshot_compatible_object_schemas() {
+        // Reproduces the exact `properties.fallback.properties.probabilityBetween.items`
+        // Moonshot 400 caused by MCP tuple schemas (`items: [{type:number}, {type:number}]`
+        // or Draft 2020-12 `prefixItems` + `items: false`).
+        let draft07_tuple = json!({
+            "type": "object",
+            "properties": {
+                "fallback": {
+                    "type": "object",
+                    "properties": {
+                        "probabilityBetween": {
+                            "type": "array",
+                            "items": [
+                                { "type": "number" },
+                                { "type": "number" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let out = normalize_parameters(draft07_tuple);
+        let pb = &out["properties"]["fallback"]["properties"]["probabilityBetween"];
+        assert!(pb["items"].is_object(), "items must be a JSON object: {pb}");
+        assert_eq!(pb["items"], json!({ "type": "number" }));
+        assert_eq!(pb["minItems"], 2);
+        assert_eq!(pb["maxItems"], 2);
+
+        let draft2020 = json!({
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }, { "type": "number" }],
+                    "items": false
+                }
+            }
+        });
+        let out2 = normalize_parameters(draft2020);
+        let pair = &out2["properties"]["pair"];
+        assert!(pair.get("prefixItems").is_none());
+        assert!(pair["items"].is_object(), "items must be an object: {pair}");
+        assert!(pair["items"]["anyOf"].is_array());
+        assert_eq!(pair["minItems"], 2);
+        assert_eq!(pair["maxItems"], 2);
+    }
+
+    #[test]
     fn tool_call_round_trips_without_index() {
         let call = ToolCall::new("call_9", 3, "ping", "{}");
         let json = serde_json::to_string(&call).unwrap();
@@ -779,5 +1003,32 @@ mod tests {
         assert_eq!(back.index, 0); // defaulted, never needed after streaming
         assert_eq!(back.kind, "function");
         assert_eq!(back.function.name, "ping");
+    }
+
+    #[test]
+    fn param_healing_and_auth_hints_catch_common_failures() {
+        let body = serde_json::json!({
+            "model": "test",
+            "thinking": {"type": "enabled"},
+            "presence_penalty": 0.3
+        });
+        let obj = body.as_object().unwrap();
+        assert_eq!(
+            extract_rejected_param(obj, "Validation: `presence_penalty` is fixed at 0"),
+            Some("presence_penalty")
+        );
+        assert_eq!(
+            extract_rejected_param(obj, "unknown parameter `thinking`"),
+            Some("thinking")
+        );
+        assert_eq!(extract_rejected_param(obj, "unrelated 400 error"), None);
+
+        assert!(auth_error_hint(Some("openrouter/foo"), "and th pasted prose")
+            .unwrap()
+            .contains("whitespace"));
+        assert!(auth_error_hint(Some("kimi/kimi-k3"), "sk-or-v1-abc123")
+            .unwrap()
+            .contains("OpenRouter"));
+        assert_eq!(auth_error_hint(Some("openrouter/foo"), "sk-or-v1-abc123"), None);
     }
 }
