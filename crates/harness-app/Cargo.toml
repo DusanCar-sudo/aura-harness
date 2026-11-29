@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "harness_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "aura-harness"
 path = "src/main.rs"

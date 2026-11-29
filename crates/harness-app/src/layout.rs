@@ -23,6 +23,21 @@ use crate::{load_img_texture, App, View};
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_app(ctx, None);
+    }
+}
+
+impl App {
+    pub(crate) fn render_app(&mut self, ctx: &egui::Context, mut host_ui: Option<&mut egui::Ui>) {
+        macro_rules! show_panel {
+            ($panel:expr, |$ui:ident| $body:block) => {
+                if let Some(ref mut parent) = host_ui {
+                    $panel.show_inside(parent, |$ui| $body);
+                } else {
+                    $panel.show(ctx, |$ui| $body);
+                }
+            };
+        }
         self.drain_events(ctx);
         self.drain_swarm(ctx);
         self.absorb_mcp();
@@ -219,12 +234,12 @@ impl eframe::App for App {
                 theme::panel()
             })
             .inner_margin(egui::Margin::symmetric(10.0, 8.0));
-        egui::SidePanel::left("sidebar")
+        show_panel!(egui::SidePanel::left("sidebar")
             .frame(sidebar_frame)
             .resizable(true)
             .default_width(244.0)
-            .width_range(196.0..=340.0)
-            .show(ctx, |ui| {
+            .width_range(196.0..=340.0),
+            |ui| {
                 sidebar_action = ui::sidebar::show(
                     ui,
                     &SidebarState {
@@ -268,12 +283,12 @@ impl eframe::App for App {
                     theme::panel()
                 })
                 .inner_margin(egui::Margin::symmetric(10.0, 8.0));
-            egui::SidePanel::right("right-panel")
+            show_panel!(egui::SidePanel::right("right-panel")
                 .frame(right_frame)
                 .resizable(true)
                 .default_width(340.0)
-                .width_range(180.0..=620.0)
-                .show(ctx, |ui| {
+                .width_range(180.0..=620.0),
+                |ui| {
                     ui.set_min_width(0.0);
                     ui.set_max_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -589,10 +604,10 @@ impl eframe::App for App {
                     top: 6.0,
                     bottom: 12.0,
                 });
-            egui::TopBottomPanel::bottom("composer")
+            show_panel!(egui::TopBottomPanel::bottom("composer")
                 .show_separator_line(false)
-                .frame(composer_frame)
-                .show(ctx, |ui| {
+                .frame(composer_frame),
+                |ui| {
                     let avail = ui.available_width();
                     let col_w = avail.min(860.0);
                     let side = ((avail - col_w) * 0.5).max(0.0);
@@ -756,9 +771,9 @@ impl eframe::App for App {
                 theme::panel()
             })
             .inner_margin(egui::Margin::symmetric(14.0, 6.0));
-        egui::TopBottomPanel::top("panel-toggle-bar")
-            .frame(top_frame)
-            .show(ctx, |ui| {
+        show_panel!(egui::TopBottomPanel::top("panel-toggle-bar")
+            .frame(top_frame),
+            |ui| {
                 // Allocate right-hand status pills FIRST so a long conversation
                 // title on the left truncates cleanly instead of colliding with them.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -991,9 +1006,9 @@ impl eframe::App for App {
             } else {
                 egui::Margin::symmetric(16.0, 10.0)
             });
-        egui::CentralPanel::default()
-            .frame(central_frame)
-            .show(ctx, |ui| match self.view {
+        show_panel!(egui::CentralPanel::default()
+            .frame(central_frame),
+            |ui| { match self.view {
             View::Chat => {
                 if self.terminal.open && self.terminal.maximized {
                     term_action = ui::terminal::show(ui, &mut self.terminal, &workspace_dir);
@@ -1145,6 +1160,7 @@ impl eframe::App for App {
                     },
                 );
             }
+        }
         });
 
         match chat_action {
