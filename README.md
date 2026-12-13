@@ -36,6 +36,7 @@ sharing code with the TUI, web client, or Droid.
 
 ## Features
 
+- **Blender workflows** — search Skills for `blender` for rigging, animation and export, or `blender-3d-modeling` for procedural geometry with Python.
 - **Full model factory** — the same provider → model selector as the Aura Code
   terminal: 32 providers and 157 curated models (including **DeepSeek V4.1
   Flash 1017**), with live `/models` refresh for every provider that supports
