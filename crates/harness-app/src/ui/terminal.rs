@@ -49,6 +49,7 @@ pub fn show(ui: &mut egui::Ui, mgr: &mut TerminalManager, project_dir: &Path) ->
         active_tab,
         font_size,
         terminal_focused,
+        request_focus,
         ..
     } = mgr;
     if let Some(session) = sessions.get_mut(*active_tab) {
@@ -76,7 +77,7 @@ pub fn show(ui: &mut egui::Ui, mgr: &mut TerminalManager, project_dir: &Path) ->
                 });
         }
         if let Some(ai_payload) =
-            show_terminal_canvas(ui, session, font_size, terminal_focused, exited)
+            show_terminal_canvas(ui, session, font_size, terminal_focused, request_focus, exited)
         {
             action = TerminalAction::AskAi(ai_payload);
         }
@@ -300,6 +301,7 @@ fn show_terminal_canvas(
     session: &mut TerminalSession,
     font_size: &mut f32,
     terminal_focused: &mut bool,
+    request_focus: &mut bool,
     exited: Option<u32>,
 ) -> Option<String> {
     let mut ask_ai: Option<String> = None;
@@ -311,8 +313,9 @@ fn show_terminal_canvas(
     let canvas_size = egui::vec2(avail.x.max(120.0), avail.y.max(80.0));
     let (canvas_rect, response) = ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
 
-    if response.clicked() || response.drag_started() {
+    if *request_focus || response.clicked() || response.drag_started() || response.is_pointer_button_down_on() {
         ui.memory_mut(|m| m.request_focus(term_id));
+        *request_focus = false;
     }
 
     let focused = ui.memory(|m| m.has_focus(term_id));
@@ -373,6 +376,20 @@ fn show_terminal_canvas(
             let cell = pos_to_cell(pos);
             if let Some(sel) = &mut session.selection {
                 sel.head = cell;
+            }
+            // Drag past the top/bottom edge keeps scrolling the history, like
+            // every other terminal, so a long selection can be extended.
+            let over = if pos.y < canvas_rect.min.y {
+                canvas_rect.min.y - pos.y
+            } else if pos.y > canvas_rect.max.y {
+                -(pos.y - canvas_rect.max.y)
+            } else {
+                0.0
+            };
+            if over != 0.0 {
+                let lines = ((over.abs() / line_h).ceil() as isize).clamp(1, 3);
+                session.scroll_by(if over > 0.0 { lines } else { -lines });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
             }
         }
     } else if response.clicked_by(egui::PointerButton::Primary) {

@@ -418,6 +418,7 @@ pub struct TerminalManager {
     pub drawer_height: f32,
     pub font_size: f32,
     pub terminal_focused: bool,
+    pub request_focus: bool,
     pub last_error: Option<String>,
     next_id: usize,
     ctx_holder: Arc<Mutex<Option<egui::Context>>>,
@@ -433,6 +434,7 @@ impl Default for TerminalManager {
             drawer_height: 250.0,
             font_size: 12.5,
             terminal_focused: false,
+            request_focus: false,
             last_error: None,
             next_id: 1,
             ctx_holder: Arc::new(Mutex::new(None)),
@@ -512,8 +514,10 @@ impl TerminalManager {
         self.open = !self.open;
         if self.open {
             self.ensure_tab(cwd);
+            self.request_focus = true;
         } else {
             self.terminal_focused = false;
+            self.request_focus = false;
         }
     }
 }

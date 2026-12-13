@@ -29,13 +29,31 @@ pub fn stream_chat(
     let body = build_anthropic_body(&messages, &opts);
 
     tokio::spawn(async move {
+        let trimmed_base = base_url.trim_end_matches('/');
+        let endpoint = if trimmed_base.ends_with("/v1") {
+            format!("{trimmed_base}/messages")
+        } else {
+            format!("{trimmed_base}/v1/messages")
+        };
+        let mut req = http
+            .post(&endpoint)
+            .header("x-api-key", &api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if endpoint.contains("opencode.ai") {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            req = req
+                .header("User-Agent", "opencode/1.2.0")
+                .header("x-opencode-session", format!("ses_{ts:x}"))
+                .header("x-opencode-request", format!("req_{ts:x}"))
+                .header("x-opencode-client", "cli");
+        }
         let resp = tokio::time::timeout(
             crate::api::STREAM_IDLE_TIMEOUT,
-            http.post(format!("{}/v1/messages", base_url.trim_end_matches('/')))
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send(),
+            req.send(),
         )
         .await;
         let resp = match resp {

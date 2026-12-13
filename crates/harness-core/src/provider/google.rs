@@ -2,11 +2,16 @@
 //! Endpoint: POST https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?key={api_key}&alt=sse
 //! Body: { contents, systemInstruction?, tools?, generationConfig }.
 
-use crate::api::{ChatOptions, Message, StreamEvent, ToolDef, Usage};
+use crate::api::{ChatOptions, Message, ReasoningEffort, StreamEvent, ToolDef, Usage};
 use crate::error::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+
+/// Monotonic counter so synthesized Gemini tool-call IDs never collide across
+/// rounds in multi-step agent loops or UI tool cards.
+static NEXT_GOOGLE_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn stream_chat(
     http: reqwest::Client,
@@ -223,9 +228,31 @@ pub fn build_google_body(messages: &[Message], opts: &ChatOptions) -> Value {
         .map(|(role, parts)| json!({ "role": role, "parts": parts }))
         .collect();
 
+    let mut gen_cfg = json!({ "maxOutputTokens": max_tokens });
+    if let Some(effort) = opts.effort {
+        let model_low = opts
+            .model_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if model_low.contains("2.5") {
+            let is_pro = model_low.contains("pro");
+            let budget: u32 = match effort {
+                ReasoningEffort::None => if is_pro { 128 } else { 0 },
+                ReasoningEffort::Low => 1024,
+                ReasoningEffort::High => 8192,
+                ReasoningEffort::Max => 24576,
+            };
+            gen_cfg["thinkingConfig"] = json!({
+                "thinkingBudget": budget,
+                "includeThoughts": budget > 0,
+            });
+        }
+    }
+
     let mut body = json!({
         "contents": contents,
-        "generationConfig": { "maxOutputTokens": max_tokens },
+        "generationConfig": gen_cfg,
     });
     if !system_text.is_empty() {
         body["systemInstruction"] = json!({"parts": [{"text": system_text}]});
@@ -722,7 +749,10 @@ impl StreamState {
                                     .get("id")
                                     .and_then(Value::as_str)
                                     .map(|s| s.to_string())
-                                    .unwrap_or_else(|| format!("call_{name}_{idx}"));
+                                    .unwrap_or_else(|| {
+                                        let seq = NEXT_GOOGLE_CALL_ID.fetch_add(1, Ordering::Relaxed);
+                                        format!("call_{name}_{seq}")
+                                    });
                                 out.push(StreamEvent::ToolCallStart {
                                     index: idx,
                                     id,
@@ -937,8 +967,47 @@ mod tests {
         let events = st.parse_frame(frame);
         assert!(st.saw_tool_call);
         assert!(matches!(&events[0], StreamEvent::Reasoning(s) if s == "plan..."));
-        assert!(matches!(&events[1], StreamEvent::ToolCallStart { index: 0, name, .. } if name == "read_file"));
+        let id0 = match &events[1] {
+            StreamEvent::ToolCallStart { index: 0, id, name } if name == "read_file" => id.clone(),
+            other => panic!("unexpected event[1]: {other:?}"),
+        };
         assert!(matches!(&events[2], StreamEvent::ToolCallSignature { index: 0, signature } if signature == "sig-xyz"));
-        assert!(matches!(&events[4], StreamEvent::ToolCallStart { index: 1, id, .. } if id == "call_read_file_1"));
+        let id1 = match &events[4] {
+            StreamEvent::ToolCallStart { index: 1, id, name } if name == "read_file" => id.clone(),
+            other => panic!("unexpected event[4]: {other:?}"),
+        };
+        assert!(id0.starts_with("call_read_file_"));
+        assert!(id1.starts_with("call_read_file_"));
+        assert_ne!(id0, id1);
+
+        // A second round with a fresh StreamState must never collide with round 1 IDs.
+        let mut st2 = StreamState::default();
+        let events2 = st2.parse_frame(frame);
+        let id2 = match &events2[1] {
+            StreamEvent::ToolCallStart { id, .. } => id.clone(),
+            other => panic!("unexpected round-2 event: {other:?}"),
+        };
+        assert_ne!(id2, id0);
+        assert_ne!(id2, id1);
+    }
+
+    #[test]
+    fn maps_reasoning_effort_to_gemini_thinking_budget() {
+        let msgs = vec![Message::user("hi")];
+        let mut opts = ChatOptions {
+            model_name: Some("gemini-2.5-flash".into()),
+            effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        };
+        let body_low = build_google_body(&msgs, &opts);
+        assert_eq!(body_low["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1024);
+
+        opts.effort = Some(ReasoningEffort::None);
+        let body_none = build_google_body(&msgs, &opts);
+        assert_eq!(body_none["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+
+        opts.model_name = Some("gemini-2.5-pro".into());
+        let body_pro = build_google_body(&msgs, &opts);
+        assert_eq!(body_pro["generationConfig"]["thinkingConfig"]["thinkingBudget"], 128);
     }
 }

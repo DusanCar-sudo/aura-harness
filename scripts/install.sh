@@ -28,6 +28,16 @@ fi
 mkdir -p "${bin_dir}" "${app_dir}" "${icon_dir}"
 install -m 0755 "${binary}" "${bin_dir}/aura-harness"
 
+skills_dir="${AURA_HOME:-${HOME}/.aura}/skills"
+for source in "${repo}"/skills/*/SKILL.md; do
+    [[ -f "${source}" ]] || continue
+    relative="${source#"${repo}/skills/"}"
+    target="${skills_dir}/${relative}"
+    if [[ ! -e "${target}" ]]; then
+        install -D -m 0644 "${source}" "${target}"
+    fi
+done
+
 cat > "${bin_dir}/aura-harness-launch" <<LAUNCHER
 #!/usr/bin/env bash
 # Aura Harness launcher — ensures correct Wayland/X context.

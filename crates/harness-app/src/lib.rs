@@ -38,7 +38,27 @@ const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon.rgba");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Chat,
+    Memory,
+    Skills,
+    Cron,
+    Channels,
+    Images,
     Settings,
+}
+
+/// Live state for a chat session running concurrently in the background while
+/// the user switches to another conversation.
+pub(crate) struct BackgroundTurn {
+    pub(crate) session: Session,
+    pub(crate) live: LiveTurn,
+    pub(crate) live_steps: Vec<harness_core::agent::AgentStep>,
+    pub(crate) chat_subagents: Vec<harness_core::agent::SubagentProgress>,
+    pub(crate) cards: Vec<ToolCard>,
+    pub(crate) busy: bool,
+    pub(crate) events: Option<tokio::sync::mpsc::Receiver<LoopEvent>>,
+    pub(crate) approvals: Option<tokio::sync::mpsc::Sender<Approval>>,
+    pub(crate) error: Option<String>,
+    pub(crate) unread: bool,
 }
 
 /// A finished online search delivered on a channel: (query, entries, warning).
@@ -64,7 +84,34 @@ pub struct App {
     pub(crate) api_key: Option<String>,
 
     pub(crate) sessions: Vec<SessionHeader>,
+    pub(crate) cli_sessions: Vec<harness_core::session::CliSessionHeader>,
+    pub(crate) source_filter: ui::sidebar::SessionSourceFilter,
     pub(crate) session: Option<Session>,
+    /// Concurrent chat sessions executing in the background (keyed by session id).
+    pub(crate) bg_turns: BTreeMap<String, BackgroundTurn>,
+    /// Native unlimited AGENTMEM / Mnemai + AURA.md Memory Studio.
+    pub(crate) memory_studio: ui::memory::MemoryStudioState,
+    /// Cross-agent Reusable Skills Studio (~/.agents, ~/.aura, Project, ~/.hermes).
+    pub(crate) skills_studio: ui::skills::SkillsStudioState,
+    /// Visual Cron & Automations Studio (Track 4).
+    pub(crate) cron_studio: ui::cron::CronStudioState,
+    pub(crate) cron_tx: std_mpsc::Sender<harness_core::cron::AutomationRunOutcome>,
+    pub(crate) cron_rx: std_mpsc::Receiver<harness_core::cron::AutomationRunOutcome>,
+    pub(crate) last_cron_tick: std::time::Instant,
+    /// Unified Channels Hub (Track 4).
+    pub(crate) channels_hub: ui::channels::ChannelsHubState,
+    pub(crate) channel_probe_tx: std_mpsc::Sender<harness_core::channels::ChannelProbeResult>,
+    pub(crate) channel_probe_rx: std_mpsc::Receiver<harness_core::channels::ChannelProbeResult>,
+    pub(crate) channel_send_tx: std_mpsc::Sender<harness_core::channels::ChannelSendResult>,
+    pub(crate) channel_send_rx: std_mpsc::Receiver<harness_core::channels::ChannelSendResult>,
+    /// Built-In Image Generation & Editing Studio (Track 5).
+    pub(crate) image_studio: ui::images::ImageStudioState,
+    pub(crate) image_gen_tx: std_mpsc::Sender<Result<harness_core::images::GeneratedImageRecord, String>>,
+    pub(crate) image_gen_rx: std_mpsc::Receiver<Result<harness_core::images::GeneratedImageRecord, String>>,
+    pub(crate) image_probe_tx: std_mpsc::Sender<bool>,
+    pub(crate) image_probe_rx: std_mpsc::Receiver<bool>,
+    pub(crate) image_svc_tx: std_mpsc::Sender<Result<String, String>>,
+    pub(crate) image_svc_rx: std_mpsc::Receiver<Result<String, String>>,
 
     pub(crate) draft: String,
     /// One-shot: the composer grabs keyboard focus on the next frame.
@@ -104,6 +151,8 @@ pub struct App {
 
     pub(crate) view: View,
     pub(crate) key_input: String,
+    pub(crate) codex_login: Option<tokio::sync::oneshot::Receiver<String>>,
+    pub(crate) codex_login_status: String,
     pub(crate) error: Option<String>,
     /// Success notes (green), e.g. "added X from GitHub".
     pub(crate) status: Option<String>,
@@ -124,18 +173,26 @@ pub struct App {
     /// Last background values written to disk.
     pub(crate) bg_saved_image: String,
     pub(crate) bg_saved_opacity: f32,
-    pub(crate) bg_saved_auto_approve: bool,
     /// Popup window state for the plugin browser.
     pub(crate) show_browser: bool,
     /// Right-click rename: the conversation being renamed and its edit buffer.
     pub(crate) renaming: Option<String>,
     pub(crate) rename_buf: String,
+    /// Left conversations sidebar visibility (Ctrl+\ or rail medallion click).
+    pub(crate) sidebar_open: bool,
+    /// Live search query filtering conversations in the sidebar.
+    pub(crate) session_query: String,
     pub(crate) right_panel: bool,
     pub(crate) right_tab: RightTab,
     /// The Members crew: parallel agent loops over one task.
     pub(crate) swarm: ui::members::Swarm,
     /// Graphical 4-lane Kanban popup window state.
     pub(crate) kanban: ui::kanban::KanbanState,
+    /// Execution Targets & Permissions Studio modal state (Track 3).
+    pub(crate) targets_modal: ui::targets::TargetsModalState,
+    /// Async live probe results for execution targets.
+    pub(crate) target_probe_rx:
+        Option<std_mpsc::Receiver<harness_core::targets::TargetProbeResult>>,
     /// The task typed in the Members panel. Kept out of the composer so a
     /// crew run never competes with an open chat.
     pub(crate) crew_task: String,
@@ -143,6 +200,7 @@ pub struct App {
     pub(crate) preview: ui::preview::PreviewState,
     pub(crate) workspace_mode: ui::editor::WorkspaceMode,
     pub(crate) editor: ui::editor::EditorState,
+    pub(crate) planner: ui::planner::PlannerState,
     pub(crate) terminal: terminal::TerminalManager,
     pub(crate) catalog_query: String,
     pub(crate) catalog_category: String,
@@ -200,10 +258,22 @@ impl App {
         // from the first prompt. Repair those sessions once, on launch.
         repair_untitled_sessions();
 
-        let config = Config::load().unwrap_or_default();
+        let mut config = Config::load().unwrap_or_default();
+        if let Ok(env_theme) = std::env::var("AURA_HARNESS_THEME") {
+            if let Some(choice) = config::ThemeChoice::from_slug(&env_theme) {
+                config.theme = choice;
+            }
+        }
         harness_core::provider::set_custom_providers(config.custom_providers.clone());
         let (model_fetch_tx, model_fetch_rx) = std_mpsc::channel();
+        let (cron_tx, cron_rx) = std_mpsc::channel();
+        let (channel_probe_tx, channel_probe_rx) = std_mpsc::channel();
+        let (channel_send_tx, channel_send_rx) = std_mpsc::channel();
+        let (image_gen_tx, image_gen_rx) = std_mpsc::channel();
+        let (image_probe_tx, image_probe_rx) = std_mpsc::channel();
+        let (image_svc_tx, image_svc_rx) = std_mpsc::channel();
         let auto_approve = config.auto_approve;
+        let sidebar_open = config.sidebar_open;
         let project_root = config.project_root.trim().to_string();
         let show_hidden = config.show_hidden_files;
         let right_tab = match config.right_panel_tab.trim() {
@@ -221,6 +291,7 @@ impl App {
         ));
         let api_key = config::load_api_key();
         let sessions = Session::list_all().unwrap_or_default();
+        let cli_sessions = harness_core::session::list_cli_sessions(40);
 
         let model = config.model;
         let effort = config.reasoning_effort;
@@ -242,7 +313,28 @@ impl App {
             plugins,
             api_key,
             sessions,
+            cli_sessions,
+            source_filter: ui::sidebar::SessionSourceFilter::All,
             session: initial_session,
+            bg_turns: BTreeMap::new(),
+            memory_studio: ui::memory::MemoryStudioState::default(),
+            skills_studio: ui::skills::SkillsStudioState::default(),
+            cron_studio: ui::cron::CronStudioState::default(),
+            cron_tx,
+            cron_rx,
+            last_cron_tick: std::time::Instant::now(),
+            channels_hub: ui::channels::ChannelsHubState::default(),
+            channel_probe_tx,
+            channel_probe_rx,
+            channel_send_tx,
+            channel_send_rx,
+            image_studio: ui::images::ImageStudioState::default(),
+            image_gen_tx,
+            image_gen_rx,
+            image_probe_tx,
+            image_probe_rx,
+            image_svc_tx,
+            image_svc_rx,
             draft: String::new(),
             focus_composer: true,
             attachments: Vec::new(),
@@ -271,12 +363,18 @@ impl App {
             mcp_errors: BTreeMap::new(),
             mcp_tool_counts: BTreeMap::new(),
             mcp_connecting: std::collections::BTreeSet::new(),
-            view: if key_is_set(&key_input) {
+            view: if std::env::var("AURA_HARNESS_OPEN_SETTINGS").is_ok_and(|v| v == "1") {
+                View::Settings
+            } else if std::env::var("AURA_HARNESS_OPEN_CHAT").is_ok_and(|v| v == "1")
+                || key_is_set(&key_input)
+            {
                 View::Chat
             } else {
                 View::Settings
             },
             key_input,
+            codex_login: None,
+            codex_login_status: String::new(),
             error: None,
             status: None,
             md_cache: CommonMarkCache::default(),
@@ -289,17 +387,20 @@ impl App {
             bg_blend_active: false,
             bg_saved_image: String::new(),
             bg_saved_opacity: -1.0,
-            bg_saved_auto_approve: false,
             show_browser: false,
             renaming: None,
             rename_buf: String::new(),
-            right_panel: true,
+            sidebar_open: if standalone { sidebar_open } else { false },
+            session_query: String::new(),
+            right_panel: standalone,
             right_tab,
             swarm: ui::members::Swarm::new(),
             kanban: ui::kanban::KanbanState {
                 open: std::env::var("AURA_HARNESS_OPEN_KANBAN").is_ok_and(|v| v == "1"),
                 ..Default::default()
             },
+            targets_modal: ui::targets::TargetsModalState::default(),
+            target_probe_rx: None,
             crew_task: String::new(),
             file_tree: ui::filetree::FileTreeState::new(if project_root.is_empty() {
                 std::path::PathBuf::from(".")
@@ -310,6 +411,7 @@ impl App {
             preview: ui::preview::PreviewState::new(),
             workspace_mode: ui::editor::WorkspaceMode::default(),
             editor: ui::editor::EditorState::default(),
+            planner: ui::planner::PlannerState::default(),
             terminal: terminal::TerminalManager::default(),
             catalog_query: String::new(),
             catalog_category: String::new(),
@@ -330,6 +432,7 @@ impl App {
         app.refresh_available();
 
         app.registry = tools::from_plugins(&app.plugins, app.config.auto_approve);
+        app.sync_registry_target_and_permission();
         app.boot_mcp();
         app.boot_directory();
         app.fetch_all_ready_models(true);
@@ -368,6 +471,44 @@ impl App {
                 }
                 app.terminal.open = true;
                 app.terminal.ensure_tab(&cwd);
+            }
+        }
+        if std::env::var("AURA_HARNESS_OPEN_PLAN").is_ok_and(|v| v == "1") {
+            app.view = View::Chat;
+            app.workspace_mode = ui::editor::WorkspaceMode::Plan;
+        }
+        let wd = app.workspace_dir();
+        app.memory_studio.reload();
+        app.skills_studio.reload(Some(&wd));
+        app.cron_studio.reload();
+        app.channels_hub.reload();
+        app.image_studio.reload();
+        if std::env::var("AURA_HARNESS_BLANK_SLATE").is_ok_and(|v| v == "1") {
+            app.new_blank_slate_session();
+            app.view = View::Chat;
+        }
+        if let Ok(open_tgt) = std::env::var("AURA_HARNESS_OPEN_TARGETS") {
+            let trimmed = open_tgt.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                let select_id = if trimmed == "1" {
+                    app.config.active_target.clone()
+                } else {
+                    trimmed.to_string()
+                };
+                let targets = app.config.targets.clone();
+                app.targets_modal.open_for(&select_id, &targets);
+            }
+        }
+        if let Ok(open_view) = std::env::var("AURA_HARNESS_OPEN_VIEW") {
+            match open_view.trim().to_ascii_lowercase().as_str() {
+                "memory" => app.view = View::Memory,
+                "skills" => app.view = View::Skills,
+                "cron" | "automations" => app.view = View::Cron,
+                "channels" => app.view = View::Channels,
+                "images" | "image" => app.view = View::Images,
+                "settings" => app.view = View::Settings,
+                "chat" => app.view = View::Chat,
+                _ => {}
             }
         }
         app
@@ -450,17 +591,61 @@ impl App {
 
     // ---- sessions ---------------------------------------------------------
 
-    /// Start a fresh conversation. If a turn is still streaming, stop it first
-    /// so its events cannot land in the new chat; the partial answer is kept
-    /// in the old conversation.
+    /// Park an actively streaming foreground session into `bg_turns` so it keeps
+    /// running in parallel while the user switches to another chat.
+    fn park_active_turn(&mut self) {
+        if !(self.busy || self.events.is_some()) {
+            return;
+        }
+        let Some(sess) = self.session.take() else {
+            return;
+        };
+        let id = sess.header.id.clone();
+        self.bg_turns.insert(
+            id,
+            BackgroundTurn {
+                session: sess,
+                live: std::mem::take(&mut self.live),
+                live_steps: std::mem::take(&mut self.live_steps),
+                chat_subagents: std::mem::take(&mut self.chat_subagents),
+                cards: std::mem::take(&mut self.cards),
+                busy: self.busy,
+                events: self.events.take(),
+                approvals: self.approvals.take(),
+                error: self.error.take(),
+                unread: false,
+            },
+        );
+        self.busy = false;
+    }
+
+    /// Promote a parked (running or recently finished) session back into the foreground.
+    fn promote_turn(&mut self, id: &str) -> bool {
+        let Some(turn) = self.bg_turns.remove(id) else {
+            return false;
+        };
+        self.session = Some(turn.session);
+        self.live = turn.live;
+        self.live_steps = turn.live_steps;
+        self.chat_subagents = turn.chat_subagents;
+        self.cards = turn.cards;
+        self.busy = turn.busy;
+        self.events = turn.events;
+        self.approvals = turn.approvals;
+        self.error = turn.error;
+        true
+    }
+
+    /// Start a fresh conversation without killing any in-flight turn: if the current
+    /// chat is streaming, park it cleanly into `bg_turns` so both run in parallel.
     fn new_session(&mut self) {
         // Clicking + twice should not pile up identical empty chats.
-        let already_blank = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.messages.is_empty() && s.header.title.trim() == "New chat");
-        if already_blank {
-            self.stop();
+        let already_blank = self.session.as_ref().is_some_and(|s| {
+            s.messages.is_empty()
+                && s.header.title.trim() == "New chat"
+                && !s.header.blank_slate
+        });
+        if already_blank && !self.busy && self.events.is_none() {
             self.live.clear();
             self.live_steps.clear();
             self.chat_subagents.clear();
@@ -470,13 +655,25 @@ impl App {
             return;
         }
 
-        // Unconditional: a turn can be between `Finished` and `TurnComplete`,
-        // and its last event must not land in the new chat.
-        self.stop();
+        self.park_active_turn();
 
-        let fresh = Session::new("New chat");
-        // Save it at once so it appears in the sidebar; the title becomes the
-        // first prompt when the user sends.
+        let mut fresh = Session::new("New chat");
+        fresh.header.profile_id = self.config.active_profile.clone();
+        let _ = fresh.save();
+        self.session = Some(fresh);
+        self.refresh_sessions();
+        self.live.clear();
+        self.live_steps.clear();
+        self.chat_subagents.clear();
+        self.cards.clear();
+        self.error = None;
+        self.focus_composer = true;
+    }
+
+    /// Start a clean-room Blank Slate session isolated from AURA.md, memory, and skills.
+    pub(crate) fn new_blank_slate_session(&mut self) {
+        self.park_active_turn();
+        let fresh = Session::new_blank_slate("Blank slate");
         let _ = fresh.save();
         self.session = Some(fresh);
         self.refresh_sessions();
@@ -489,8 +686,13 @@ impl App {
     }
 
     fn open_session(&mut self, id: &str) {
-        // Switching chats must not leave the old stream feeding this one.
-        self.stop();
+        if self.session.as_ref().map(|s| s.header.id.as_str()) == Some(id) {
+            return;
+        }
+        self.park_active_turn();
+        if self.promote_turn(id) {
+            return;
+        }
         let path = sessions_dir().join(format!("{id}.jsonl"));
         match Session::load(&path) {
             Ok(s) => {
@@ -505,10 +707,40 @@ impl App {
         }
     }
 
+    /// Import an `aura` CLI session JSON into native Harness storage (or reopen if already imported).
+    pub(crate) fn open_cli_session(&mut self, cli_path: &std::path::Path) {
+        self.park_active_turn();
+        match Session::import_cli_session(cli_path) {
+            Ok(imported) => {
+                let id = imported.header.id.clone();
+                if self.promote_turn(&id) {
+                    return;
+                }
+                let existing_path = sessions_dir().join(format!("{id}.jsonl"));
+                let session = if existing_path.is_file() {
+                    Session::load(&existing_path).unwrap_or(imported)
+                } else {
+                    let _ = imported.save();
+                    imported
+                };
+                self.session = Some(session);
+                self.refresh_sessions();
+                self.live.clear();
+                self.live_steps.clear();
+                self.chat_subagents.clear();
+                self.cards.clear();
+                self.error = None;
+                self.status = Some("Imported Aura CLI session — ready to continue".into());
+            }
+            Err(e) => self.error = Some(format!("could not import CLI session: {e}")),
+        }
+    }
+
     fn delete_session(&mut self, id: &str) {
         if self.session.as_ref().map(|s| s.header.id.as_str()) == Some(id) {
             self.stop();
         }
+        self.bg_turns.remove(id);
         let path = sessions_dir().join(format!("{id}.jsonl"));
         if let Err(e) = std::fs::remove_file(&path) {
             self.error = Some(format!("could not delete conversation: {e}"));
@@ -551,6 +783,518 @@ impl App {
 
     fn refresh_sessions(&mut self) {
         self.sessions = Session::list_all().unwrap_or_default();
+        self.cli_sessions = harness_core::session::list_cli_sessions(40);
+    }
+
+    pub(crate) fn is_blank_slate(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.header.blank_slate)
+    }
+
+    pub(crate) fn toggle_blank_slate(&mut self) {
+        if let Some(sess) = self.session.as_mut() {
+            sess.header.blank_slate = !sess.header.blank_slate;
+            let on = sess.header.blank_slate;
+            let _ = sess.save();
+            self.refresh_sessions();
+            self.status = Some(if on {
+                "Blank Slate enabled — AURA.md, memory, and skills isolated for this chat".into()
+            } else {
+                "Blank Slate disabled — normal memory and skills restored".into()
+            });
+        } else {
+            self.new_blank_slate_session();
+        }
+    }
+
+    pub(crate) fn apply_profile(&mut self, profile_id: &str) {
+        let Some(prof) = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.config.active_profile = prof.id.clone();
+        if !prof.model_id.trim().is_empty() {
+            self.config.model_id = prof.model_id.clone();
+            self.config.base_url = harness_core::provider::base_url_for(&prof.model_id);
+        }
+        // Switching workspaces must not undo the user's permission choice.
+        if !prof.auto_approve && self.config.effective_permission().auto_approve() {
+            self.config.set_permission_preset(harness_core::targets::PermissionPreset::ConfirmMutating);
+            self.sync_registry_target_and_permission();
+        }
+        let _ = self.config.save();
+        self.status = Some(format!("Profile switched to {}", prof.name));
+    }
+
+    pub(crate) fn sync_registry_target_and_permission(&mut self) {
+        let profile = self.config.active_target_profile();
+        let perm = self.config.effective_permission();
+        self.registry.set_target(profile.target);
+        self.registry.set_permission(perm);
+        if perm != harness_core::targets::PermissionPreset::ConfirmMutating {
+            // The live permission change resolves any pending decision, even in parked chats.
+            for card in self.cards.iter_mut().chain(
+                self.bg_turns.values_mut().flat_map(|turn| turn.cards.iter_mut()),
+            ) {
+                card.needs_approval = false;
+            }
+        }
+    }
+
+    pub(crate) fn activate_target_by_query(&mut self, query: &str) -> Result<String, String> {
+        let q = query.trim().to_ascii_lowercase();
+        let found = self
+            .config
+            .targets
+            .iter()
+            .find(|t| {
+                t.id.eq_ignore_ascii_case(&q)
+                    || t.name.to_ascii_lowercase() == q
+                    || (q == "local" && t.id == "local-full")
+                    || (q == "sandbox" && t.id == "local-sandbox")
+                    || t.name.to_ascii_lowercase().contains(&q)
+            })
+            .cloned();
+        match found {
+            Some(prof) => {
+                self.config.active_target = prof.id.clone();
+                self.sync_registry_target_and_permission();
+                let _ = self.config.save();
+                self.status = Some(format!(
+                    "Target active: {} ({})",
+                    prof.name,
+                    prof.target.status_label()
+                ));
+                Ok(prof.name)
+            }
+            None => Err(format!("No execution target matching “{query}”")),
+        }
+    }
+
+    pub(crate) fn set_permission_preset(
+        &mut self,
+        preset: harness_core::targets::PermissionPreset,
+    ) {
+        self.config.set_permission_preset(preset);
+        self.sync_registry_target_and_permission();
+        if let Err(e) = self.config.save() {
+            self.error = Some(format!("Could not save permission preset: {e}"));
+        } else {
+            self.status = Some(format!("Permission preset: {}", preset.label()));
+        }
+    }
+
+    pub(crate) fn handle_targets_action(&mut self, action: ui::targets::TargetsAction) {
+        use ui::targets::TargetsAction;
+        match action {
+            TargetsAction::SetPermission(preset) => {
+                self.set_permission_preset(preset);
+                self.targets_modal.notice = Some(format!("Permission preset set to {}", preset.label()));
+            }
+            TargetsAction::Activate(id) => {
+                if let Some(prof) = self.config.targets.iter().find(|t| t.id == id).cloned() {
+                    self.config.active_target = prof.id.clone();
+                    self.sync_registry_target_and_permission();
+                    let _ = self.config.save();
+                    let msg = format!(
+                        "Active target: {} ({})",
+                        prof.name,
+                        prof.target.status_label()
+                    );
+                    self.targets_modal.notice = Some(msg.clone());
+                    self.status = Some(msg);
+                }
+            }
+            TargetsAction::SaveDraft(draft) => {
+                if let Some(slot) = self.config.targets.iter_mut().find(|t| t.id == draft.id) {
+                    *slot = draft.clone();
+                } else {
+                    self.config.targets.push(draft.clone());
+                }
+                self.sync_registry_target_and_permission();
+                let _ = self.config.save();
+                self.targets_modal.notice = Some(format!("Saved target “{}”", draft.name));
+                self.status = Some(format!("Saved execution target “{}”", draft.name));
+            }
+            TargetsAction::AddTarget(profile) => {
+                if !self.config.targets.iter().any(|t| t.id == profile.id) {
+                    self.config.targets.push(profile.clone());
+                }
+                let _ = self.config.save();
+                self.targets_modal.notice = Some(format!("Added target “{}”", profile.name));
+            }
+            TargetsAction::Delete(id) => {
+                if id == "local-full" || id == "local-sandbox" {
+                    return;
+                }
+                self.config.targets.retain(|t| t.id != id);
+                if self.config.active_target == id {
+                    self.config.active_target = harness_core::targets::default_target_id();
+                }
+                self.sync_registry_target_and_permission();
+                let _ = self.config.save();
+                let active_id = self.config.active_target.clone();
+                let targets = self.config.targets.clone();
+                self.targets_modal.select(&active_id, &targets);
+                self.targets_modal.notice = Some("Deleted custom target".into());
+            }
+            TargetsAction::TestConnection(profile) => {
+                let (tx, rx) = std_mpsc::channel();
+                self.target_probe_rx = Some(rx);
+                let cwd = self.workspace_dir();
+                let id = profile.id.clone();
+                let target = profile.target.clone();
+                self.rt.spawn(async move {
+                    let res = harness_core::targets::probe_target(&id, &target, &cwd).await;
+                    let _ = tx.send(res);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn last_assistant_reply(&self) -> Option<String> {
+        self.session.as_ref().and_then(|s| {
+            s.messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+                .map(|m| m.content.trim().to_string())
+        })
+    }
+
+    pub(crate) fn spawn_cron_job(&mut self, job: harness_core::cron::AutomationJob) {
+        if self.cron_studio.running_ids.contains(&job.id) {
+            return;
+        }
+        self.cron_studio.running_ids.insert(job.id.clone());
+        let http = self.http.clone();
+        let target = self.config.active_target_profile().target;
+        let cwd = self.workspace_dir();
+        let model_id = if self.config.model_id.trim().is_empty() {
+            "deepseek-flash".to_string()
+        } else {
+            self.config.model_id.clone()
+        };
+        let fallback_key = self.api_key.clone();
+        let tx = self.cron_tx.clone();
+        self.rt.spawn(async move {
+            let outcome = harness_core::cron::execute_job(
+                http,
+                job,
+                target,
+                cwd,
+                model_id,
+                fallback_key,
+            )
+            .await;
+            let _ = tx.send(outcome);
+        });
+    }
+
+    pub(crate) fn tick_cron_scheduler(&mut self) {
+        if self.last_cron_tick.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.last_cron_tick = std::time::Instant::now();
+        let now = chrono::Local::now();
+        let due_jobs: Vec<harness_core::cron::AutomationJob> =
+            harness_core::cron::has_any_due(&self.cron_studio.jobs, now)
+                .into_iter()
+                .filter(|j| !self.cron_studio.running_ids.contains(&j.id))
+                .cloned()
+                .collect();
+        for job in due_jobs {
+            self.spawn_cron_job(job);
+        }
+    }
+
+    pub(crate) fn handle_cron_action(&mut self, action: ui::cron::CronAction) {
+        use ui::cron::CronAction;
+        match action {
+            CronAction::Reload => {
+                self.cron_studio.reload();
+                self.cron_studio.notice = Some("Reloaded automations.json".into());
+            }
+            CronAction::SaveJob(job) => {
+                if let Err(e) = job.schedule.validate() {
+                    self.cron_studio.notice = Some(format!("Invalid schedule: {e}"));
+                    return;
+                }
+                if let Some(slot) = self.cron_studio.jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = job.clone();
+                } else {
+                    self.cron_studio.jobs.push(job.clone());
+                }
+                match harness_core::cron::save_jobs(&self.cron_studio.jobs) {
+                    Ok(()) => {
+                        self.cron_studio.notice = Some(format!("Saved automation “{}”", job.name));
+                        self.status = Some(format!("Saved automation “{}”", job.name));
+                    }
+                    Err(e) => self.cron_studio.notice = Some(format!("Save failed: {e}")),
+                }
+            }
+            CronAction::DeleteJob(id) => {
+                self.cron_studio.jobs.retain(|j| j.id != id);
+                let _ = harness_core::cron::save_jobs(&self.cron_studio.jobs);
+                self.cron_studio.selected_id = None;
+                self.cron_studio.draft = None;
+                self.cron_studio.dirty = false;
+                self.cron_studio.reload();
+                self.cron_studio.notice = Some("Deleted automation".into());
+            }
+            CronAction::ToggleEnabled(id) => {
+                if let Some(job) = self.cron_studio.jobs.iter_mut().find(|j| j.id == id) {
+                    job.enabled = !job.enabled;
+                    let enabled_now = job.enabled;
+                    let name = job.name.clone();
+                    let _ = harness_core::cron::save_jobs(&self.cron_studio.jobs);
+                    self.cron_studio.notice = Some(format!(
+                        "{} “{}”",
+                        if enabled_now { "Enabled" } else { "Paused" },
+                        name
+                    ));
+                }
+            }
+            CronAction::RunNow(job) => {
+                if let Some(slot) = self.cron_studio.jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = job.clone();
+                } else {
+                    self.cron_studio.jobs.push(job.clone());
+                }
+                let _ = harness_core::cron::save_jobs(&self.cron_studio.jobs);
+                self.cron_studio.notice = Some(format!("Running “{}”…", job.name));
+                self.spawn_cron_job(job);
+            }
+        }
+    }
+
+    pub(crate) fn handle_channels_action(&mut self, action: ui::channels::ChannelsAction) {
+        use ui::channels::ChannelsAction;
+        match action {
+            ChannelsAction::Reload => {
+                self.channels_hub.reload();
+            }
+            ChannelsAction::ProbeOne(id) => {
+                self.channels_hub.probing.insert(id.clone());
+                let tx = self.channel_probe_tx.clone();
+                self.rt.spawn(async move {
+                    let res = harness_core::channels::probe_channel(&id).await;
+                    let _ = tx.send(res);
+                });
+            }
+            ChannelsAction::ProbeAll => {
+                let ids: Vec<String> = self
+                    .channels_hub
+                    .channels
+                    .iter()
+                    .filter(|c| c.configured)
+                    .map(|c| c.id.clone())
+                    .collect();
+                for id in ids {
+                    self.channels_hub.probing.insert(id.clone());
+                    let tx = self.channel_probe_tx.clone();
+                    self.rt.spawn(async move {
+                        let res = harness_core::channels::probe_channel(&id).await;
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+            ChannelsAction::Send {
+                channel_id,
+                target,
+                subject,
+                body,
+            } => {
+                self.channels_hub.sending = true;
+                self.channels_hub.last_send = None;
+                let tx = self.channel_send_tx.clone();
+                let cid = channel_id.clone();
+                self.rt.spawn(async move {
+                    let res = harness_core::channels::send_channel_message(
+                        &cid, &target, &subject, &body,
+                    )
+                    .await;
+                    let msg = match res {
+                        Ok(summary) => harness_core::channels::ChannelSendResult {
+                            channel_id: cid,
+                            ok: true,
+                            summary,
+                        },
+                        Err(e) => harness_core::channels::ChannelSendResult {
+                            channel_id: cid,
+                            ok: false,
+                            summary: e.to_string(),
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ChannelsAction::LoadLastReply => {
+                if let Some(reply) = self.last_assistant_reply() {
+                    self.channels_hub.compose_body = reply;
+                }
+            }
+            ChannelsAction::AddWebhook(hook) => {
+                let mut hooks = harness_core::channels::load_webhooks();
+                hooks.retain(|h| h.id != hook.id);
+                let new_id = format!("webhook:{}", hook.id);
+                hooks.push(hook);
+                let _ = harness_core::channels::save_webhooks(&hooks);
+                self.channels_hub.reload();
+                self.channels_hub.select(&new_id);
+            }
+            ChannelsAction::DeleteWebhook(hook_id) => {
+                let mut hooks = harness_core::channels::load_webhooks();
+                hooks.retain(|h| h.id != hook_id);
+                let _ = harness_core::channels::save_webhooks(&hooks);
+                self.channels_hub.selected_id = None;
+                self.channels_hub.reload();
+            }
+        }
+    }
+
+    pub(crate) fn probe_local_sdxs_async(&self) {
+        let http = self.http.clone();
+        let tx = self.image_probe_tx.clone();
+        self.rt.spawn(async move {
+            let online = harness_core::images::probe_local_sdxs(&http).await;
+            let _ = tx.send(online);
+        });
+    }
+
+    pub(crate) fn handle_image_studio_action(&mut self, action: ui::images::ImageStudioAction) {
+        use ui::images::ImageStudioAction;
+        match action {
+            ImageStudioAction::Reload => {
+                self.image_studio.reload();
+                self.probe_local_sdxs_async();
+            }
+            ImageStudioAction::ProbeLocalSdxs => {
+                self.probe_local_sdxs_async();
+            }
+            ImageStudioAction::ControlLocalSdxs(start) => {
+                self.image_studio.service_busy = true;
+                self.image_studio.error = None;
+                let tx = self.image_svc_tx.clone();
+                let probe_tx = self.image_probe_tx.clone();
+                let http = self.http.clone();
+                self.rt.spawn(async move {
+                    let res = harness_core::images::control_local_sdxs_service(start)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let online = harness_core::images::probe_local_sdxs(&http).await;
+                    let _ = probe_tx.send(online);
+                });
+            }
+            ImageStudioAction::PickSourceFile => {
+                let picked = self.rt.block_on(
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file(),
+                );
+                if let Some(handle) = picked {
+                    self.image_studio.source_path = handle.path().display().to_string();
+                }
+            }
+            ImageStudioAction::Generate(req) => {
+                self.image_studio.generating = true;
+                self.image_studio.error = None;
+                self.image_studio.notice = None;
+                let http = self.http.clone();
+                let tx = self.image_gen_tx.clone();
+                self.rt.spawn(async move {
+                    let res = harness_core::images::generate_or_edit(&http, &req)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+            }
+            ImageStudioAction::AttachToChat(path) => match attach::read_attachment(&path) {
+                Ok(att) => {
+                    self.attachments.push(att);
+                    self.view = View::Chat;
+                    self.workspace_mode = ui::editor::WorkspaceMode::Chat;
+                    self.focus_composer = true;
+                    self.status = Some(format!("Attached {} to chat", path.display()));
+                }
+                Err(e) => {
+                    self.image_studio.error = Some(format!("Could not attach image: {e}"));
+                }
+            },
+            ImageStudioAction::SetAsWallpaper(path) => {
+                self.config.background_image = path.display().to_string();
+                let _ = self.config.save();
+                self.image_studio.notice = Some("Applied as workspace wallpaper".into());
+                self.status = Some("Workspace wallpaper updated".into());
+            }
+            ImageStudioAction::Delete(path) => {
+                if let Err(e) = harness_core::images::delete_generated_image(&path) {
+                    self.image_studio.error = Some(format!("Delete failed: {e}"));
+                } else {
+                    self.image_studio.textures.remove(&path);
+                    self.image_studio.selected_path = None;
+                    self.image_studio.reload();
+                    self.image_studio.notice = Some("Deleted image".into());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn running_session_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut set = std::collections::BTreeSet::new();
+        if self.busy {
+            if let Some(s) = &self.session {
+                set.insert(s.header.id.clone());
+            }
+        }
+        for (id, turn) in &self.bg_turns {
+            if turn.busy || turn.events.is_some() {
+                set.insert(id.clone());
+            }
+        }
+        set
+    }
+
+    pub(crate) fn approval_session_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut set = std::collections::BTreeSet::new();
+        if self.cards.iter().any(|c| c.awaiting_approval()) {
+            if let Some(s) = &self.session {
+                set.insert(s.header.id.clone());
+            }
+        }
+        for (id, turn) in &self.bg_turns {
+            if turn.cards.iter().any(|c| c.awaiting_approval()) {
+                set.insert(id.clone());
+            }
+        }
+        set
+    }
+
+    pub(crate) fn unread_session_ids(&self) -> std::collections::BTreeSet<String> {
+        self.bg_turns
+            .iter()
+            .filter(|(_, t)| t.unread && !t.busy)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(crate) fn bg_running_count(&self) -> usize {
+        self.bg_turns
+            .values()
+            .filter(|t| t.busy || t.events.is_some())
+            .count()
+    }
+
+    pub(crate) fn parallel_running_count(&self) -> usize {
+        self.bg_running_count() + usize::from(self.busy)
     }
 
     fn persist(&mut self) {
@@ -740,8 +1484,31 @@ impl App {
         self.rebuild_mcp_status();
     }
 
+    fn check_mcp(&mut self) {
+        if self.mcp_rx.is_some() {
+            return;
+        }
+        let servers: BTreeMap<_, _> = self.plugins.mcp.iter()
+            .filter(|(name, server)| server.enabled && !self.mcp_tool_counts.contains_key(*name))
+            .map(|(name, server)| (name.clone(), server.clone()))
+            .collect();
+        if servers.is_empty() {
+            self.status = Some("All enabled MCP servers are already connected.".into());
+            return;
+        }
+        for name in servers.keys() {
+            self.mcp_errors.remove(name);
+            self.mcp_connecting.insert(name.clone());
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.mcp_rx = Some(rx);
+        self.rebuild_mcp_status();
+        self.rt.spawn(mcp::connect_streaming(servers, tx));
+    }
+
     fn reconnect(&mut self) {
-        self.registry = tools::from_plugins(&self.plugins, self.config.auto_approve);
+        self.registry.reload_plugins(&self.plugins);
+        self.sync_registry_target_and_permission();
         self.boot_mcp();
     }
 
@@ -930,8 +1697,10 @@ impl App {
         let mut count = 0usize;
         for (name, srv) in found {
             if config::validate_mcp_command(&srv.command, &srv.args).is_ok() {
-                self.plugins.mcp.insert(name, srv);
-                count += 1;
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.plugins.mcp.entry(name) {
+                    entry.insert(srv);
+                    count += 1;
+                }
             }
         }
         if let Err(e) = self.plugins.save() {
@@ -968,8 +1737,7 @@ impl App {
             .filter(|(name, _)| !self.plugins.mcp.contains_key(name))
             .map(|(name, server)| AvailableServer {
                 name,
-                command: server.command,
-                args: server.args,
+                server,
             })
             .collect();
     }
@@ -1118,6 +1886,11 @@ impl App {
         ctx: &egui::Context,
     ) {
         match action {
+            ui::model_factory::ModelFactoryAction::OpenCodexSettings => {
+                self.model_factory.open = false;
+                self.view = View::Settings;
+                ui::settings::open_model_tab(ctx);
+            }
             ui::model_factory::ModelFactoryAction::Select(model) => {
                 self.select_model(&model.id, &model.family);
                 self.model_factory.open = false;
@@ -1511,10 +2284,13 @@ impl App {
             self.api_key.clone()
         };
         let Some(key) = resolved_key else {
-            self.error = Some(
-                "add an API key for your selected model in Settings (or set AURA_HOME / env vars)"
-                    .into(),
-            );
+            let is_codex = harness_core::provider::detect_provider_kind(&self.config.model_id)
+                == harness_core::provider::TransportClass::Codex;
+            self.error = Some(if is_codex {
+                "Sign in under Settings → Model & Providers → ChatGPT accounts.".into()
+            } else {
+                "Add an API key for your selected model in Settings.".into()
+            });
             self.view = View::Settings;
             return;
         };
@@ -1580,12 +2356,54 @@ impl App {
         // The folder note is rebuilt every send (not stored in the session) so
         // it follows the file tree's root.
         let project_dir = absolute_dir(&self.file_tree.root);
+        let blank_slate = session.header.blank_slate;
         let mut history = Vec::new();
+        let active_profile = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == self.config.active_profile);
+        let profile_prompt = active_profile
+            .map(|p| p.system_prompt.as_str())
+            .unwrap_or("");
+        let use_memory = active_profile.map(|p| p.use_memory).unwrap_or(true);
+        let use_skills = active_profile.map(|p| p.use_skills).unwrap_or(true);
         let combined_prompt = effective_system_prompt(
             &self.config.agent_preset,
             &self.config.system_prompt,
         );
-        let system = system_message(&combined_prompt, &project_dir);
+        let skills_prompt = if use_skills && !blank_slate {
+            harness_core::skills::render_skills_prompt(
+                &self.skills_studio.skills,
+                &self.config.pinned_skills,
+                &self.config.disabled_skills,
+                &work_prompt,
+            )
+        } else {
+            String::new()
+        };
+        let aura_md = if use_memory && !blank_slate {
+            self.memory_studio.aura_md.as_str()
+        } else {
+            ""
+        };
+        let mut system = system_message_with_context(
+            &combined_prompt,
+            profile_prompt,
+            aura_md,
+            &skills_prompt,
+            &project_dir,
+            blank_slate,
+        );
+        if self.config.effective_permission().auto_approve() {
+            system.push_str("\n\nFull Access is active. For the requested work, use shell and file tools directly without asking for routine tool approval in chat.");
+        }
+        if let Some(target_notice) = self.config.active_target_profile().target.prompt_notice() {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&target_notice);
+        }
         if !system.is_empty() {
             history.push(Message::system(system));
         }
@@ -1749,10 +2567,8 @@ impl App {
             return;
         }
 
-        // Full tool access for the whole crew.
         self.ensure_mcp_for_work(&task, project_dir_is_usable(&project_dir).then_some(project_dir.as_path()));
         let mut registry = self.registry.clone();
-        registry.set_auto_approve(true);
         if project_dir_is_usable(&project_dir) {
             registry.set_cwd(&project_dir);
         }
@@ -1831,6 +2647,226 @@ impl App {
             self.live.freeze_reasoning_clock();
             self.persist();
         }
+
+        // Drain every concurrently executing background chat session.
+        let mut any_bg_active = false;
+        let mut any_key_rotated = false;
+        for turn in self.bg_turns.values_mut() {
+            let mut bg_batch = Vec::new();
+            let mut bg_disconnected = false;
+            if let Some(rx) = turn.events.as_mut() {
+                any_bg_active = true;
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => bg_batch.push(ev),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            bg_disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            for ev in bg_batch {
+                match ev {
+                    LoopEvent::Reasoning(text) => {
+                        turn.live.touch_reasoning();
+                        turn.live.reasoning.push_str(&text);
+                    }
+                    LoopEvent::Content(text) => turn.live.content.push_str(&text),
+                    LoopEvent::ToolRequested {
+                        call_id,
+                        name,
+                        summary,
+                        needs_approval,
+                    } => {
+                        let needs_approval = needs_approval
+                            && self.registry.permission() == harness_core::targets::PermissionPreset::ConfirmMutating;
+                        turn.cards
+                            .push(ToolCard::new(call_id, name, summary, needs_approval));
+                    }
+                    LoopEvent::ToolFinished {
+                        call_id,
+                        name,
+                        output,
+                        is_error,
+                    } => {
+                        let shown = agent::truncate_for_display(&output, 4000);
+                        if let Some(card) = turn.cards.iter_mut().find(|c| c.call_id == call_id) {
+                            card.output = Some(shown);
+                            card.is_error = is_error;
+                        } else {
+                            let mut card =
+                                ToolCard::new(call_id.clone(), name, String::new(), false);
+                            card.output = Some(shown);
+                            card.is_error = is_error;
+                            turn.cards.push(card);
+                        }
+                        turn.session.messages.push(Message::tool_result(call_id, output));
+                        let _ = turn.session.save();
+                    }
+                    LoopEvent::TurnComplete(message) => {
+                        turn.session.messages.push(message);
+                        turn.live.clear();
+                        if turn.busy {
+                            turn.live.touch_thinking();
+                        }
+                        let _ = turn.session.save();
+                    }
+                    LoopEvent::StepsUpdated(steps) => turn.live_steps = steps,
+                    LoopEvent::Subagent(progress) => {
+                        if let Some(existing) = turn
+                            .chat_subagents
+                            .iter_mut()
+                            .find(|s| s.call_id == progress.call_id)
+                        {
+                            *existing = progress;
+                        } else {
+                            turn.chat_subagents.push(progress);
+                        }
+                    }
+                    LoopEvent::KeyRotated(notice) => {
+                        self.status = Some(notice);
+                        any_key_rotated = true;
+                    }
+                    LoopEvent::Finished { .. } => {
+                        turn.busy = false;
+                        turn.unread = true;
+                        turn.live.freeze_reasoning_clock();
+                    }
+                    LoopEvent::Failed(message) => {
+                        turn.error = Some(message);
+                        turn.busy = false;
+                        turn.unread = true;
+                    }
+                }
+            }
+            if bg_disconnected {
+                turn.events = None;
+                turn.approvals = None;
+                turn.busy = false;
+                turn.unread = true;
+                turn.live.freeze_reasoning_clock();
+                let _ = turn.session.save();
+            }
+        }
+        if any_key_rotated {
+            self.model_factory
+                .refresh_all_pool_summaries(&self.config.custom_providers);
+        }
+        if any_bg_active {
+            ctx.request_repaint();
+        }
+
+        // Drain async execution target health probes.
+        if let Some(rx) = self.target_probe_rx.as_ref() {
+            let mut got = None;
+            if let Ok(res) = rx.try_recv() {
+                got = Some(res);
+            }
+            if let Some(res) = got {
+                self.targets_modal.probing = None;
+                self.targets_modal
+                    .probe_results
+                    .insert(res.target_id.clone(), res);
+                self.target_probe_rx = None;
+                ctx.request_repaint();
+            } else if self.targets_modal.probing.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+
+        // Background Cron scheduler tick + async run results.
+        self.tick_cron_scheduler();
+        let mut cron_changed = false;
+        while let Ok(outcome) = self.cron_rx.try_recv() {
+            self.cron_studio.running_ids.remove(&outcome.job_id);
+            if let Some(job) = self
+                .cron_studio
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == outcome.job_id)
+            {
+                let job_name = job.name.clone();
+                let ok = outcome.log.ok;
+                let ms = outcome.log.duration_ms;
+                job.record_run(outcome.log);
+                if self.cron_studio.selected_id.as_deref() == Some(job.id.as_str())
+                    && !self.cron_studio.dirty
+                {
+                    self.cron_studio.draft = Some(job.clone());
+                }
+                let msg = format!(
+                    "Automation “{job_name}” {} ({ms} ms)",
+                    if ok { "succeeded" } else { "failed" }
+                );
+                self.cron_studio.notice = Some(msg.clone());
+                self.status = Some(msg);
+                cron_changed = true;
+            }
+        }
+        if cron_changed {
+            let _ = harness_core::cron::save_jobs(&self.cron_studio.jobs);
+            ctx.request_repaint();
+        }
+        if !self.cron_studio.running_ids.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Drain Unified Channels Hub async probes & sends.
+        while let Ok(res) = self.channel_probe_rx.try_recv() {
+            self.channels_hub.probing.remove(&res.channel_id);
+            self.channels_hub
+                .probe_results
+                .insert(res.channel_id.clone(), res);
+            ctx.request_repaint();
+        }
+        while let Ok(sent) = self.channel_send_rx.try_recv() {
+            self.channels_hub.sending = false;
+            if sent.ok {
+                self.status = Some(sent.summary.clone());
+            }
+            self.channels_hub.last_send = Some(sent);
+            ctx.request_repaint();
+        }
+        if !self.channels_hub.probing.is_empty() || self.channels_hub.sending {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Drain Image Studio async generation, SDXS probe, and systemd control events.
+        while let Ok(online) = self.image_probe_rx.try_recv() {
+            self.image_studio.local_sdxs_online = Some(online);
+            ctx.request_repaint();
+        }
+        while let Ok(res) = self.image_svc_rx.try_recv() {
+            self.image_studio.service_busy = false;
+            match res {
+                Ok(msg) => {
+                    self.image_studio.notice = Some(msg.clone());
+                    self.status = Some(msg);
+                }
+                Err(e) => self.image_studio.error = Some(e),
+            }
+            ctx.request_repaint();
+        }
+        while let Ok(res) = self.image_gen_rx.try_recv() {
+            self.image_studio.generating = false;
+            match res {
+                Ok(rec) => {
+                    let msg = format!("Saved {} ({:.1}s)", rec.id, rec.duration_ms as f32 / 1000.0);
+                    self.image_studio.selected_path = Some(rec.path.clone());
+                    self.image_studio.reload();
+                    self.image_studio.notice = Some(msg.clone());
+                    self.status = Some(msg);
+                }
+                Err(e) => self.image_studio.error = Some(e),
+            }
+            ctx.request_repaint();
+        }
+        if self.image_studio.generating || self.image_studio.service_busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
         if let Some(text) = self.pending_speak.take() {
             self.speak(text, ctx);
         }
@@ -1849,6 +2885,8 @@ impl App {
                 summary,
                 needs_approval,
             } => {
+                let needs_approval = needs_approval
+                    && self.registry.permission() == harness_core::targets::PermissionPreset::ConfirmMutating;
                 self.cards
                     .push(ToolCard::new(call_id, name, summary, needs_approval));
             }
@@ -1919,11 +2957,13 @@ impl App {
     }
 
     fn decide(&mut self, call_id: &str, decision: Approval) {
-        if let Some(card) = self.cards.iter_mut().find(|c| c.call_id == call_id) {
-            card.decision = Some(decision.clone());
-        }
+        let Some(card) = self.cards.iter_mut().find(|c| c.call_id == call_id && c.awaiting_approval()) else {
+            return;
+        };
         if let Some(tx) = self.approvals.as_mut() {
-            let _ = tx.try_send(decision);
+            if tx.try_send(decision.clone()).is_ok() {
+                card.decision = Some(decision);
+            }
         }
     }
 
@@ -1931,6 +2971,29 @@ impl App {
 
     fn apply_settings(&mut self, action: SettingsAction, ctx: &egui::Context) {
         match action {
+            SettingsAction::LoginCodex(label) if self.codex_login.is_none() => {
+                self.codex_login_status = "Waiting for ChatGPT sign-in in your browser…".into();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.codex_login = Some(rx);
+                let ctx = ctx.clone();
+                self.rt.spawn(async move {
+                    let result = harness_core::provider::codex::aura_command("aura")
+                        .args(["login", "chatgpt", "--account", &label])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output()
+                        .await;
+                    let message = match result {
+                        Ok(output) if output.status.success() => "ChatGPT account saved.",
+                        Ok(_) => "Sign-in failed. Run aura login chatgpt --account <label> for details.",
+                        Err(_) => "Could not start Aura Code. Install or update it to add ChatGPT accounts.",
+                    };
+                    let _ = tx.send(message.to_owned());
+                    ctx.request_repaint();
+                });
+            }
+            SettingsAction::LoginCodex(_) => {}
             SettingsAction::SaveKey(key) => {
                 let trimmed = key.trim().to_string();
                 if trimmed.is_empty() {
@@ -1946,8 +3009,8 @@ impl App {
                     }
                 }
             }
+            SettingsAction::SetPermission(preset) => self.set_permission_preset(preset),
             SettingsAction::SaveConfig => {
-                self.registry.set_auto_approve(self.config.auto_approve);
                 let wanted_root = if self.config.project_root.trim().is_empty() {
                     std::path::PathBuf::from(".")
                 } else {
@@ -1998,6 +3061,7 @@ impl App {
                 self.reconnect();
             }
             SettingsAction::Reconnect => self.reconnect(),
+            SettingsAction::CheckMcp => self.check_mcp(),
             SettingsAction::Close => self.view = View::Chat,
         }
         ctx.request_repaint();
@@ -2012,8 +3076,18 @@ impl App {
                 self.view = View::Chat;
                 self.focus_composer = true;
             }
+            SidebarAction::NewBlankSlate => {
+                self.new_blank_slate_session();
+                self.view = View::Chat;
+                self.focus_composer = true;
+            }
             SidebarAction::Open(id) => {
                 self.open_session(&id);
+                self.view = View::Chat;
+                self.focus_composer = true;
+            }
+            SidebarAction::OpenCli(path) => {
+                self.open_cli_session(&path);
                 self.view = View::Chat;
                 self.focus_composer = true;
             }
@@ -2027,19 +3101,169 @@ impl App {
                     .unwrap_or_default();
                 self.renaming = Some(id);
             }
-            SidebarAction::OpenSettings => self.view = View::Settings,
-            SidebarAction::OpenPlugins => {
-                self.right_panel = true;
-                self.right_tab = RightTab::Plugins;
+            SidebarAction::Collapse => {
+                self.sidebar_open = false;
+                self.config.sidebar_open = false;
+                let _ = self.config.save();
             }
-            SidebarAction::Theme(choice) => {
-                // Leave `applied_theme` untouched so `layout` sees the diff
-                // and calls `theme::apply(ctx, choice)` immediately.
-                self.config.theme = choice;
-                if let Err(e) = self.config.save() {
-                    self.error = Some(format!("could not save settings: {e}"));
+        }
+    }
+
+    pub(crate) fn handle_memory_action(&mut self, action: ui::memory::MemoryAction) {
+        match action {
+            ui::memory::MemoryAction::Refresh => {
+                self.memory_studio.reload();
+                self.memory_studio.banner = Some(("Reloaded shared memory & AURA.md".into(), false));
+            }
+            ui::memory::MemoryAction::SaveAuraMd(content) => {
+                match harness_core::memory::save_aura_md(&content) {
+                    Ok(()) => {
+                        self.memory_studio.aura_md = content;
+                        self.memory_studio.aura_md_dirty = false;
+                        self.memory_studio.banner = Some(("Saved ~/AURA.md".into(), false));
+                    }
+                    Err(e) => {
+                        self.memory_studio.banner = Some((e.to_string(), true));
+                    }
                 }
             }
+            ui::memory::MemoryAction::SaveNote(note) => {
+                let dir = self.memory_studio.store_dir.clone();
+                match harness_core::memory::save_note(&dir, &note) {
+                    Ok(saved) => {
+                        self.memory_studio.reload();
+                        self.memory_studio.select_note(&saved);
+                        self.memory_studio.banner = Some((
+                            format!("Saved {} and synced MEMORY.md", saved.filename),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.memory_studio.banner = Some((e.to_string(), true));
+                    }
+                }
+            }
+            ui::memory::MemoryAction::DeleteNote(filename) => {
+                let dir = self.memory_studio.store_dir.clone();
+                match harness_core::memory::delete_note(&dir, &filename) {
+                    Ok(()) => {
+                        self.memory_studio.reload();
+                        self.memory_studio.banner = Some((format!("Deleted {filename}"), false));
+                    }
+                    Err(e) => {
+                        self.memory_studio.banner = Some((e.to_string(), true));
+                    }
+                }
+            }
+            ui::memory::MemoryAction::InsertInChat(snippet) => {
+                if !self.draft.trim().is_empty() {
+                    self.draft.push_str("\n\n");
+                }
+                self.draft.push_str(&snippet);
+                self.view = View::Chat;
+                self.focus_composer = true;
+            }
+        }
+    }
+
+    pub(crate) fn handle_skills_action(&mut self, action: ui::skills::SkillsAction) {
+        let wd = self.workspace_dir();
+        match action {
+            ui::skills::SkillsAction::Refresh => {
+                self.skills_studio.reload(Some(&wd));
+                self.skills_studio.banner = Some((
+                    format!("Scanned {} local skills", self.skills_studio.skills.len()),
+                    false,
+                ));
+            }
+            ui::skills::SkillsAction::SetMode(id, mode) => {
+                self.config.pinned_skills.retain(|saved| saved != &id);
+                self.config.disabled_skills.retain(|saved| saved != &id);
+                match mode {
+                    ui::skills::SkillMode::Auto => {}
+                    ui::skills::SkillMode::Pin => self.config.pinned_skills.push(id),
+                    ui::skills::SkillMode::Off => self.config.disabled_skills.push(id),
+                }
+                if let Err(error) = self.config.save() {
+                    self.skills_studio.banner = Some((error.to_string(), true));
+                }
+            }
+            ui::skills::SkillsAction::SaveSkill {
+                name,
+                description,
+                body,
+            } => {
+                let root = harness_core::skills::primary_skills_dir();
+                match harness_core::skills::save_skill(&root, &name, &description, &body) {
+                    Ok(saved) => {
+                        self.skills_studio.reload(Some(&wd));
+                        self.skills_studio.select_skill(&saved);
+                        self.skills_studio.banner = Some((
+                            format!("Saved reusable skill to {}", saved.path.display()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.skills_studio.banner = Some((e.to_string(), true));
+                    }
+                }
+            }
+            ui::skills::SkillsAction::PackageCurrentChat => {
+                if let Some(sess) = &self.session {
+                    let (name, desc, body) = harness_core::skills::draft_skill_from_session(sess);
+                    self.skills_studio.start_new_skill(name, desc, body);
+                    self.skills_studio.banner = Some((
+                        "Drafted SKILL.md from current chat — review and click Save SKILL.md".into(),
+                        false,
+                    ));
+                } else {
+                    self.skills_studio.banner =
+                        Some(("Open a chat conversation first to package it as a skill".into(), true));
+                }
+            }
+            ui::skills::SkillsAction::UseInChat(snippet) => {
+                if !self.draft.trim().is_empty() {
+                    self.draft.push_str("\n\n");
+                }
+                self.draft.push_str(&snippet);
+                self.view = View::Chat;
+                self.focus_composer = true;
+            }
+        }
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.config.sidebar_open = self.sidebar_open;
+        let _ = self.config.save();
+    }
+
+    pub(crate) fn select_theme(&mut self, choice: harness_core::config::ThemeChoice) {
+        self.config.theme = choice;
+        if let Err(e) = self.config.save() {
+            self.error = Some(format!("could not save settings: {e}"));
+        }
+    }
+
+    pub(crate) fn toggle_chrome_bridge(&mut self) {
+        if self
+            .plugins
+            .mcp
+            .get("aura_chrome")
+            .is_some_and(|c| c.enabled && !self.mcp_errors.contains_key("aura_chrome"))
+        {
+            self.right_panel = true;
+            self.right_tab = RightTab::Plugins;
+        } else {
+            if let Some(cfg) = self.plugins.mcp.get_mut("aura_chrome") {
+                cfg.enabled = true;
+            } else {
+                self.plugins = harness_core::config::with_chrome_plugin(
+                    std::mem::take(&mut self.plugins),
+                );
+            }
+            let _ = self.plugins.save();
+            self.reconnect();
         }
     }
 
@@ -2343,10 +3567,12 @@ fn project_dir_is_usable(dir: &std::path::Path) -> bool {
 }
 
 const BASE_SYSTEM: &str = "\
+New projects belong in /mnt/onedata/projects/<project-name>. Treat this as the default workspace even when this app or agent starts from the system drive. Before creating a project, check that folder for an existing project and continue it when appropriate.\n\n\
 Execute tasks thoroughly using the autonomous engineering loop:
 1. For non-trivial multi-step work, maintain a live plan with `update_steps`.
 2. Batch independent `read_file`, `grep`, `glob`, and `list_files` calls in parallel, and delegate deep multi-file investigation or isolated checks to `spawn_subagent`.
 3. Verify every edit with tests, builds, or direct file inspection before reporting completion. Only state paths, symbols, and outputs actually observed.
+4. Strict transcript truthfulness: never invent, embellish, or fabricate user messages, questions asked, approvals, or decisions in reports or summaries. Only attribute to the user or yourself exchanges that literally appear in the current conversation history; if earlier context is missing or compacted, say so instead of reconstructing a plausible narrative.
 Never end your turn with an empty response after calling tools.";
 
 pub(crate) fn effective_system_prompt(preset: &str, custom: &str) -> String {
@@ -2362,6 +3588,38 @@ pub(crate) fn effective_system_prompt(preset: &str, custom: &str) -> String {
         (true, false) => custom.to_string(),
         (false, false) => format!("{addon}\n\n{custom}"),
     }
+}
+
+/// Build the complete turn system message. In **Blank Slate** mode, strips
+/// `AURA.md`, custom profile overlays, and reusable skills completely so the
+/// chat executes in a clean room with zero cross-session bleed.
+pub(crate) fn system_message_with_context(
+    prompt: &str,
+    profile_prompt: &str,
+    aura_md: &str,
+    skills_prompt: &str,
+    root: &std::path::Path,
+    blank_slate: bool,
+) -> String {
+    if blank_slate {
+        return system_message("", root);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let base = system_message(prompt, root);
+    if !base.trim().is_empty() {
+        parts.push(base);
+    }
+    if !profile_prompt.trim().is_empty() {
+        parts.push(format!("## Active Profile Instructions\n{}", profile_prompt.trim()));
+    }
+    if !aura_md.trim().is_empty() {
+        let trimmed: String = aura_md.trim().chars().take(6000).collect();
+        parts.push(format!("## Standing Rules (AURA.md)\n{trimmed}"));
+    }
+    if !skills_prompt.trim().is_empty() {
+        parts.push(skills_prompt.trim().to_string());
+    }
+    parts.join("\n\n")
 }
 
 /// The user's system prompt plus where the tools run, so the model does not
@@ -2588,6 +3846,11 @@ pub fn run_standalone() -> eframe::Result<()> {
             .with_app_id("aura-harness")
             .with_title("AURA harness")
             .with_icon(window_icon()),
+        #[cfg(target_os = "linux")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        })),
         ..Default::default()
     };
 
@@ -2710,6 +3973,35 @@ mod tests {
     #[test]
     fn embedded_icon_is_64x64_rgba() {
         assert_eq!(ICON_RGBA.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn blank_slate_strips_memory_profile_and_skills_from_system_prompt() {
+        let normal = system_message_with_context(
+            "custom prompt",
+            "strict coding profile",
+            "# Standing rules\nAlways remember Dusan",
+            "## Pinned Active Skills\n### Skill: release-check",
+            std::path::Path::new("/tmp"),
+            false,
+        );
+        assert!(normal.contains("strict coding profile"));
+        assert!(normal.contains("Always remember Dusan"));
+        assert!(normal.contains("release-check"));
+
+        let isolated = system_message_with_context(
+            "custom prompt",
+            "strict coding profile",
+            "# Standing rules\nAlways remember Dusan",
+            "## Pinned Active Skills\n### Skill: release-check",
+            std::path::Path::new("/tmp"),
+            true,
+        );
+        assert!(!isolated.contains("custom prompt"));
+        assert!(!isolated.contains("strict coding profile"));
+        assert!(!isolated.contains("Always remember Dusan"));
+        assert!(!isolated.contains("release-check"));
+        assert!(isolated.contains("/tmp"));
     }
 
     #[test]

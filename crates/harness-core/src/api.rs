@@ -427,12 +427,25 @@ fn wire_message(m: &Message) -> Value {
             .tool_calls
             .iter()
             .map(|tc| {
+                // Ensure arguments is valid JSON on the wire. Providers like Groq
+                // strictly validate function.arguments (failing with 400 "invalid JSON
+                // in messages[...].tool_calls[...].function.arguments: unexpected end
+                // of JSON input" if a previous stream was interrupted or cut off).
+                let raw_args = tc.function.arguments.trim();
+                let safe_args = if raw_args.is_empty() {
+                    "{}".to_string()
+                } else if serde_json::from_str::<Value>(raw_args).is_ok() {
+                    tc.function.arguments.clone()
+                } else {
+                    // Argument was cut off or malformed: serialize empty object or raw string inside JSON
+                    json!({"_truncated_args": raw_args}).to_string()
+                };
                 json!({
                     "id": tc.id,
                     "type": tc.kind,
                     "function": {
                         "name": tc.function.name,
-                        "arguments": tc.function.arguments,
+                        "arguments": safe_args,
                     }
                 })
             })
@@ -598,6 +611,7 @@ pub fn stream_chat(
                     http, api_key, base_url.as_deref(), messages, opts,
                 );
             }
+            TransportClass::Codex => return crate::provider::codex::stream_chat(messages, opts),
             TransportClass::OpenAiCompatible => {}
         }
     }
@@ -617,6 +631,17 @@ pub fn stream_chat(
                 let mut req = http.post(&endpoint).json(&body);
                 if !api_key.is_empty() && api_key != "local" && api_key != "custom" {
                     req = req.bearer_auth(&api_key);
+                }
+                if endpoint.contains("opencode.ai") {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    req = req
+                        .header("User-Agent", "opencode/1.2.0")
+                        .header("x-opencode-session", format!("ses_{ts:x}"))
+                        .header("x-opencode-request", format!("req_{ts:x}_{attempt}"))
+                        .header("x-opencode-client", "cli");
                 }
                 let r = match timeout(STREAM_IDLE_TIMEOUT, req.send()).await {
                     Ok(Ok(r)) => r,
@@ -918,6 +943,21 @@ mod tests {
             call.get("index").is_none(),
             "index is local bookkeeping and must not reach the API"
         );
+    }
+
+    #[test]
+    fn assistant_tool_calls_sanitize_malformed_json_for_the_wire() {
+        let mut m = Message::user("");
+        m.role = "assistant".into();
+        m.tool_calls = vec![ToolCall::new("call_cutoff", 0, "write_file", "{\"content\": \"")];
+
+        let body = build_body(&[m], &ChatOptions::default());
+        let call = &body["messages"][0]["tool_calls"][0];
+
+        assert_eq!(call["id"], "call_cutoff");
+        let args_str = call["function"]["arguments"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(args_str).expect("arguments must be valid JSON");
+        assert_eq!(parsed["_truncated_args"], "{\"content\": \"");
     }
 
     #[test]

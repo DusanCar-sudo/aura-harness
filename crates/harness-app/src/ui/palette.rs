@@ -77,11 +77,11 @@ pub fn show(ui: &mut Ui, state: &mut PaletteState, draft: &mut String) -> Option
         }
     }
 
-    egui::Frame::none()
-        .fill(theme::card())
+    egui::Frame::popup(ui.style())
+        .fill(theme::card_elevated())
         .stroke(egui::Stroke::new(
-            1.0_f32,
-            theme::badge_stroke(theme::accent()),
+            1.5_f32,
+            theme::accent().gamma_multiply(0.85),
         ))
         .rounding(egui::Rounding::same(10.0))
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
@@ -108,10 +108,10 @@ pub fn show(ui: &mut Ui, state: &mut PaletteState, draft: &mut String) -> Option
             }
 
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (i, spec) in hits.iter().take(40).enumerate() {
+                    for (i, spec) in hits.iter().take(20).enumerate() {
                         let selected = i == state.selected;
                         let row = crate::ui::row_button(
                             ui,

@@ -115,6 +115,12 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         base_url_env: &["ANTHROPIC_BASE_URL"], prefix: "", live: true, local: false,
     },
     ProviderSpec {
+        id: "codex", name: "ChatGPT (subscription)", desc: "GPT models with a ChatGPT sign-in",
+        group: ProviderGroup::Direct,
+        env_keys: &[], base_url: None,
+        base_url_env: &[], prefix: "codex/", live: false, local: false,
+    },
+    ProviderSpec {
         id: "openai", name: "OpenAI", desc: "GPT & o-series direct PAYG API",
         group: ProviderGroup::Direct,
         env_keys: &["OPENAI_API_KEY"], base_url: Some("https://api.openai.com/v1"),
@@ -179,6 +185,12 @@ pub const PROVIDERS: &[ProviderSpec] = &[
     },
     // ── Cloud Gateways & Inference ─────────────────────────────────────────
     ProviderSpec {
+        id: "nexrouter", name: "NexRouter", desc: "OpenAI-compatible NexRouter gateway",
+        group: ProviderGroup::Cloud,
+        env_keys: &["NEXROUTER_API_KEY"], base_url: Some("https://api.nexrouter.ai/v1"),
+        base_url_env: &["NEXROUTER_BASE_URL"], prefix: "nexrouter/", live: true, local: false,
+    },
+    ProviderSpec {
         id: "openrouter", name: "OpenRouter", desc: "Pay-per-use aggregator, free models available",
         group: ProviderGroup::Cloud,
         env_keys: &["OPENROUTER_API_KEY"], base_url: Some("https://openrouter.ai/api/v1"),
@@ -233,6 +245,12 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         group: ProviderGroup::Cloud,
         env_keys: &["FPT_API_KEY"], base_url: Some("https://mkp-api.fptcloud.com/v1"),
         base_url_env: &["FPT_BASE_URL"], prefix: "fpt/", live: true, local: false,
+    },
+    ProviderSpec {
+        id: "ovhcloud", name: "OVHcloud AI Endpoints", desc: "OpenAI-compatible chat",
+        group: ProviderGroup::Cloud,
+        env_keys: &["OVH_AI_ENDPOINTS_ACCESS_TOKEN"], base_url: Some("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
+        base_url_env: &["OVH_AI_ENDPOINTS_BASE_URL"], prefix: "ovhcloud/", live: false, local: false,
     },
     ProviderSpec {
         id: "cloudflare", name: "Cloudflare Workers AI", desc: "Workers AI OpenAI-compatible endpoint",
@@ -360,6 +378,9 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("claude-3-5-haiku-20241022", "Claude 3.5 Haiku", "anthropic", "Fastest · legacy"),
     m("claude-3-opus-20240229", "Claude 3 Opus", "anthropic", "Powerful · legacy"),
 
+    m("codex/gpt-6.2-astra", "GPT-6.2 Astra", "codex", "ChatGPT subscription"),
+    m("codex/gpt-5.3-codex", "GPT-5.3 Codex", "codex", "ChatGPT subscription"),
+
     // ── OpenAI (offline fallback — refresh live for the current lineup) ──
     m("gpt-4o", "GPT-4o", "openai", "Powerful · multimodal"),
     m("gpt-4o-mini", "GPT-4o mini", "openai", "Fast · cheap"),
@@ -380,7 +401,14 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "google", "Fast · cheap"),
     m("gemini-3-flash-preview", "Gemini 3 Flash (preview)", "google", "Fast"),
 
-    // ── Qwen (DashScope Cloud API) ───────────────────────────────────────
+    // ── Qwen (DashScope Cloud API, PAYG sk- key) ──────────────────────────
+    // Dec 2026: qwen3.8-max / qwen4-max / qwen3.7-plus / qwen3.8-flash carry
+    // the 1M-token new-user free quota (Singapore); legacy ids lost theirs
+    // 2026-10-29 but remain for funded workspaces serving them.
+    m("qwen/qwen3.8-max", "Qwen3.8 Max", "qwen", "Powerful · flagship · free quota"),
+    m("qwen/qwen4-max", "Qwen4 Max", "qwen", "Powerful · free quota"),
+    m("qwen/qwen3.7-plus", "Qwen3.7 Plus", "qwen", "Balanced · free quota"),
+    m("qwen/qwen3.8-flash", "Qwen3.8 Flash", "qwen", "Fast · free quota"),
     m("qwen/qwen3-coder-plus", "Qwen3 Coder Plus", "qwen", "Powerful · code flagship"),
     m("qwen/qwen3-coder-flash", "Qwen3 Coder Flash", "qwen", "Fastest · code"),
     m("qwen/qwen3-max", "Qwen3 Max", "qwen", "Reasoning · flagship"),
@@ -416,9 +444,11 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("nvidia/z-ai/glm-5.3-flash", "GLM 5.3 Flash (NIM)", "nvidia", "Fast · free"),
     m("nvidia/z-ai/glm-5.3", "GLM 5.3 (NIM)", "nvidia", "Powerful · free"),
     m("nvidia/deepseek-ai/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (NIM)", "nvidia", "Fast · free"),
-    m("nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra 550B (NIM)", "nvidia", "Powerful · free"),
+    m("nvidia/nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra 550B (NIM)", "nvidia", "Powerful · free"),
 
     // ── Xiaomi MiMo ──────────────────────────────────────────────────────
+    m("mimo-v2.6-pro", "MiMo V2.6 Pro", "xiaomi", "Powerful · flagship · token-plan (tp-) keys"),
+    m("mimo-v2.6-flash", "MiMo V2.6 Flash", "xiaomi", "Fast · token-plan (tp-) keys"),
     m("mimo-v2.5-pro", "MiMo V2.5 Pro", "xiaomi", "Powerful · 1T params"),
     m("mimo-v2.5", "MiMo V2.5", "xiaomi", "Fast · 310B"),
     m("mimo-v2-flash", "MiMo V2 Flash", "xiaomi", "Fastest · pay-as-you-go (sk-) keys only"),
@@ -451,6 +481,8 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("fpt/GLM-5.2", "GLM-5.2 (FPT)", "fpt", "Powerful · marketplace"),
 
     // ── Cloudflare Workers AI ────────────────────────────────────────────
+    m("ovhcloud/gpt-oss-120b", "GPT OSS 120B (OVHcloud)", "ovhcloud", "Flagship"),
+    m("ovhcloud/gpt-oss-20b", "GPT OSS 20B (OVHcloud)", "ovhcloud", "Fast"),
     m("cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast", "Llama 3.3 70B (Cloudflare)", "cloudflare", "Fast · Workers AI"),
 
     // ── BytePlus ModelArk ────────────────────────────────────────────────
@@ -490,9 +522,14 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("kilocode/kilo-auto/efficient", "Kilo Auto Efficient", "kilocode", "Fast · auto-routed"),
     m("kilocode/auto", "Kilo Auto (alias → Free)", "kilocode", "Free · auto-routed"),
 
-    // ── Alibaba Cloud Coding Plan ────────────────────────────────────────
-    m("alibaba/qwen3-coder-plus", "Qwen3 Coder Plus (Alibaba Plan)", "alibaba", "Powerful · Coding Tier"),
-    m("alibaba/qwen-max", "Qwen Max (Alibaba Plan)", "alibaba", "Powerful · Coding Tier"),
+    // ── Alibaba Cloud Coding Plan (sk-sp- plan key) ───────────────────────
+    // Exact Intl Coding Plan / Token Plan model IDs (Dec 2026).
+    m("alibaba/qwen3.7-plus", "Qwen3.7 Plus (Alibaba Plan)", "alibaba", "Powerful · Coding Tier"),
+    m("alibaba/qwen3.6-plus", "Qwen3.6 Plus (Alibaba Plan)", "alibaba", "Balanced · Coding Tier"),
+    m("alibaba/qwen3.5-plus", "Qwen3.5 Plus (Alibaba Plan)", "alibaba", "Fast · Coding Tier"),
+    m("alibaba/kimi-k2.5", "Kimi K2.5 (Alibaba Plan)", "alibaba", "Agentic · Coding Tier"),
+    m("alibaba/glm-5", "GLM-5 (Alibaba Plan)", "alibaba", "Reasoning · Coding Tier"),
+    m("alibaba/MiniMax-M2.5", "MiniMax M2.5 (Alibaba Plan)", "alibaba", "Code · Coding Tier"),
 
     // ── OpenCode Zen (PAYG) & Go (Coding Plan) ─────────────────────────────
     m("opencode/big-pickle", "Big Pickle (free)", "opencode", "Powerful · free"),
@@ -528,6 +565,7 @@ pub const KNOWN_MODELS: &[StaticModel] = &[
     m("meta/Llama-3.3-70B-Instruct", "Llama 3.3 70B (Meta AI)", "meta", "Fast · 128k"),
 
     // ── OpenRouter (offline fallback — refresh live for the full catalogue) ─
+    m("nexrouter/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash (NexRouter)", "nexrouter", "Fast"),
     m("openrouter/free", "OpenRouter Free Router", "openrouter", "Free · auto-routed"),
     m("openrouter/anthropic/claude-3.5-sonnet", "Claude 3.5 Sonnet (OR)", "openrouter", "Fast"),
     m("openrouter/anthropic/claude-3-opus", "Claude 3 Opus (OR)", "openrouter", "Powerful"),
@@ -676,6 +714,7 @@ pub fn supports_images(model_id: &str) -> bool {
     match crate::provider::provider_family(&id) {
         "anthropic" => true,
         "google" => true,
+        "codex" => true,
         "openai" => [
             "gpt-4o",
             "gpt-4.1",
@@ -804,12 +843,17 @@ pub fn is_configured(spec: &ProviderSpec) -> bool {
     if spec.local {
         return true;
     }
+    if spec.id == "codex" {
+        return crate::provider::codex::has_login_account();
+    }
     api_key_for(spec).is_some()
 }
 
 /// Human-readable key status for the factory row (static short version).
 pub fn key_status(spec: &ProviderSpec) -> &'static str {
-    if spec.local {
+    if spec.id == "codex" {
+        if is_configured(spec) { "signed in" } else { "sign in from Settings" }
+    } else if spec.local {
         "local server"
     } else if api_key_for(spec).is_some() {
         "key ready"
@@ -822,6 +866,10 @@ pub fn key_status(spec: &ProviderSpec) -> &'static str {
 
 /// Pool-aware status badge showing multi-account capacity (e.g. `4/4 keys · 4x`).
 pub fn key_status_label(spec: &ProviderSpec) -> String {
+    if spec.id == "codex" {
+        let count = crate::provider::codex::account_labels().len();
+        return if count > 1 { format!("{count} accounts") } else { key_status(spec).into() };
+    }
     if spec.local {
         return "local server".to_string();
     }
@@ -860,6 +908,15 @@ pub fn plans_for(provider_id: &str) -> Vec<ProviderPlan> {
                 label: "Alibaba Coding Plan",
                 desc: "Dedicated coding gateway (coding-intl.dashscope.aliyuncs.com)",
                 base_url: "https://coding-intl.dashscope.aliyuncs.com/v1",
+                api_key_env: "ALIBABA_API_KEY",
+                base_url_env: "ALIBABA_BASE_URL",
+                prefix: "alibaba/",
+            },
+            ProviderPlan {
+                id: "alibaba-token-plan",
+                label: "Alibaba Token Plan (Personal)",
+                desc: "Token Plan credits gateway (token-plan.ap-southeast-1.maas.aliyuncs.com) — successor to Coding Plan",
+                base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
                 api_key_env: "ALIBABA_API_KEY",
                 base_url_env: "ALIBABA_BASE_URL",
                 prefix: "alibaba/",
@@ -1292,11 +1349,9 @@ async fn fetch_openai_endpoint(
                 || id.ends_with("-free")
                 || id == "kilo-auto/free"
                 || id == "openrouter/free";
-            let full_id = if prefix.is_empty() || id.starts_with(prefix) {
-                id.to_string()
-            } else {
-                format!("{prefix}{id}")
-            };
+            // The endpoint returns wire IDs. Even an identical vendor namespace
+            // is part of that ID, not a Harness routing prefix.
+            let full_id = format!("{prefix}{id}");
             Some(enrich(
                 full_id,
                 name.to_string(),
@@ -1573,6 +1628,36 @@ fn which(bin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_nvidia_namespace_round_trips_to_wire_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /models "));
+            let body = r#"{"data":[{"id":"nvidia/test-model"}]}"#;
+            conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let models = fetch_openai_endpoint(&http, &url, "nvidia/", "nvidia", None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(models[0].id, "nvidia/nvidia/test-model");
+        assert_eq!(crate::provider::strip_routing_prefix(&models[0].id), "nvidia/test-model");
+    }
+
+    #[test]
+    fn nexrouter_picker_and_transport_agree() {
+        let spec = provider("nexrouter").unwrap();
+        let id = "nexrouter/deepseek-v4.1-flash-1017";
+        assert!(is_known(id));
+        assert_eq!(crate::provider::provider_family(id), spec.id);
+        assert_eq!(crate::provider::api_envs_for_model(id), spec.env_keys);
+        assert_eq!(crate::provider::strip_routing_prefix(id), "deepseek-v4.1-flash-1017");
+    }
 
     #[test]
     fn catalogue_is_unique_and_populated() {

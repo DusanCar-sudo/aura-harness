@@ -28,6 +28,7 @@ pub enum WorkspaceMode {
     Chat,
     Split,
     Code,
+    Plan,
 }
 
 impl WorkspaceMode {
@@ -37,6 +38,10 @@ impl WorkspaceMode {
 
     pub fn has_chat(self) -> bool {
         matches!(self, WorkspaceMode::Chat | WorkspaceMode::Split)
+    }
+
+    pub fn is_plan(self) -> bool {
+        matches!(self, WorkspaceMode::Plan)
     }
 }
 
@@ -1088,7 +1093,9 @@ fn show_active_buffer(ui: &mut egui::Ui, state: &mut EditorState) {
         scroll
             .id_salt(("editor-scroll", buf.id))
             .auto_shrink([false, false])
+            .drag_to_scroll(false)
             .show(ui, |ui| {
+                crate::ui::drag_select_autoscroll(ui);
                 let avail_w = ui.available_width();
                 let code_w = (avail_w - gutter_w - 8.0).max(200.0);
 

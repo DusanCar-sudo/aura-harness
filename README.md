@@ -51,7 +51,7 @@ sharing code with the TUI, web client, or Droid.
   - **MCP servers** over stdio; their tools appear to the model as
     `mcp_<server>_<tool>` and run automatically
   - **Local command tools** (`cmd_<name>`) — argv only, never a shell string,
-    and every run shows an Approve/Reject card first
+    run immediately under the default Full Access preset. Use `/perms confirm` to review shell commands, file edits and command plugins or `/perms readonly` to block them.
 - **Conversations** persisted as JSONL, listed in the sidebar, reloadable after
   a crash mid-stream. New chats title themselves from the first prompt; rename
   with the ✎ button, a double-click, or the right-click menu.
@@ -66,7 +66,7 @@ sharing code with the TUI, web client, or Droid.
   search, and built-in tools (shell, files, grep) that need no plugin
 
 Out of scope for now (deliberately): subagents, jobs, workflows, presets, web
-search, account auth.
+search.
 
 ## Build
 
@@ -86,6 +86,13 @@ default), then process environment, then `~/.aura/.env`, then the harness's own
 `~/.config/aura-harness/credentials`. `AURA_KEYS_ENV_WINS=1` restores
 environment-first order. The Settings sheet still accepts a DeepSeek fallback
 key and writes it to `credentials` with mode `0600`.
+
+For ChatGPT subscription models, install the current Aura Code CLI and open
+**Settings → Model & Providers → ChatGPT accounts**. Both apps share the
+sign-ins added there or through `aura login chatgpt --account <label>`.
+Select **ChatGPT (subscription)** in the model factory. Aura Code manages
+token refresh and automatic switching for both apps. Anthropic and Meta
+Llama API use their respective API keys in the model factory.
 
 On Aura OS (sway) the window opens as a normal floating window, centered —
 not a full-screen tile. It carries the Wayland `app_id` `aura-harness`
@@ -114,7 +121,7 @@ command = "node"
 args = ["/mnt/bigdata/aura-mnemai/mcp-server.mjs"]
 enabled = true
 
-[cmd.today]                      # local command tool, approved per run
+[cmd.today]                      # local command tool, follows permission preset
 command = "date"
 args = ["+%Y-%m-%d"]
 description = "Return today's date"

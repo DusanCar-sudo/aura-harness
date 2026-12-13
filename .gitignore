@@ -3,3 +3,11 @@ target/
 
 # local verification screenshots
 .artifacts/
+
+# Local dependencies and runtime data
+node_modules/
+logs/
+*.db
+.env
+.env.*
+__pycache__/

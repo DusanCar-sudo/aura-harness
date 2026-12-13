@@ -516,6 +516,7 @@ pub fn needed_mcp_servers(
     let in_unity_ws = workspace.is_some_and(|w| {
         w.join("Assets").is_dir() && w.join("ProjectSettings").is_dir()
     });
+    let in_godot_ws = workspace.is_some_and(|w| w.join("project.godot").is_file());
     let in_vercel_ws = workspace.is_some_and(|w| w.join("vercel.json").is_file());
 
     let mut needed = Vec::new();
@@ -536,13 +537,19 @@ pub fn needed_mcp_servers(
         let unity = (n.contains("unity") || cmd_blob.contains("unity"))
             && (in_unity_ws || has_any(&["unity", ".unity", "prefab", "gameobject", "scene", "c#"]));
 
+        let godot = (n.contains("godot") || cmd_blob.contains("godot"))
+            && (in_godot_ws || has_any(&["godot", ".tscn", "gdscript"]));
+        let gamedev = n.contains("gamedev")
+            && (in_godot_ws || in_unity_ws || has_any(&["game development", "gamedev", "playtest", "poly haven", "3d asset"]));
+        let summer = n.contains("summer_engine") && has_any(&["summer engine", "summer-engine"]);
+
         let vercel = (n.contains("vercel") || cmd_blob.contains("vercel"))
             && (in_vercel_ws || has_any(&["vercel", "deploy", "preview url"]));
 
         let pdf = (n.contains("pdf") || cmd_blob.contains("pdf"))
             && has_any(&["pdf", ".pdf", "invoice", "extract pages"]);
 
-        let github = (n.contains("github") || cmd_blob.contains("github"))
+        let github = (n == "github" || cmd_blob.contains("server-github"))
             && has_any(&["github", "pull request", "pr ", "issue", "gh "]);
 
         let db = (n.contains("sql") || n.contains("postgres") || n.contains("mysql") || n.contains("sqlite") || n.contains("db"))
@@ -552,7 +559,7 @@ pub fn needed_mcp_servers(
 
         let memory = n.contains("mnemai") || n == "memory" || n.ends_with("-memory");
 
-        if direct || browser || unity || vercel || pdf || github || db || figma || memory {
+        if direct || browser || unity || godot || gamedev || summer || vercel || pdf || github || db || figma || memory {
             needed.push(name.clone());
         }
     }
@@ -681,6 +688,14 @@ mod tests {
         assert!(web_needed.contains(&"mnemai".to_string()));
         assert!(web_needed.contains(&"aura-chrome".to_string()));
         assert!(!web_needed.contains(&"unity-editor-mcp".to_string()));
+
+        let mut godot = servers["unity-editor-mcp"].clone();
+        godot.command = "godot-mcp-runtime".into();
+        servers.insert("io_github_godot_runtime".into(), godot);
+        assert!(needed_mcp_servers("Playtest the Godot level", None, &servers)
+            .contains(&"io_github_godot_runtime".into()));
+        assert!(!needed_mcp_servers("Check GitHub issues", None, &servers)
+            .contains(&"io_github_godot_runtime".into()));
 
         let plain_needed = needed_mcp_servers("Refactor main.rs", None, &servers);
         assert_eq!(plain_needed, vec!["mnemai".to_string()]);

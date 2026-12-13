@@ -33,6 +33,7 @@ pub struct KeySlotEdit {
 
 #[derive(Debug, Clone)]
 pub enum ModelFactoryAction {
+    OpenCodexSettings,
     Select(ModelInfo),
     UseManual {
         provider: String,
@@ -349,7 +350,7 @@ impl ModelFactoryState {
         }
         self.load_pool_for_env(&key_env);
         if let Some(spec) = models::provider(provider_id) {
-            self.show_setup = !spec.local && !models::is_configured(spec);
+            self.show_setup = spec.id != "codex" && !spec.local && !models::is_configured(spec);
         }
     }
 
@@ -497,6 +498,8 @@ pub fn show(
     ui.separator();
 
     ui.columns(2, |columns| {
+        columns[0].visuals_mut().extreme_bg_color = theme::card();
+        columns[1].visuals_mut().extreme_bg_color = theme::field();
         // ---- left: organized providers -----------------------------------
         let left = &mut columns[0];
         let q = state.provider_query.trim().to_lowercase();
@@ -671,8 +674,14 @@ pub fn show(
                 ui.label(RichText::new("live").color(theme::ok()).small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if spec.id == "codex" {
+                    if ui.button("ChatGPT accounts…").clicked() {
+                        action = Some(ModelFactoryAction::OpenCodexSettings);
+                    }
+                    return;
+                }
                 let pool_btn = if !spec.local && !spec.env_keys.is_empty() {
-                    "Key Pool (4x) & Plan"
+                    "API keys & plan"
                 } else {
                     "Key & Plan setup"
                 };
@@ -908,6 +917,9 @@ fn provider_offers_free(state: &ModelFactoryState, spec: &ProviderSpec) -> bool 
 }
 
 fn pool_badge_for_spec(state: &ModelFactoryState, spec: &ProviderSpec) -> String {
+    if spec.id == "codex" {
+        return models::key_status_label(spec);
+    }
     if spec.local {
         return "local server".to_string();
     }
@@ -1073,59 +1085,52 @@ fn render_key_pool_section(
         .unwrap_or_default();
 
     for slot in &mut state.pool_slots {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut slot.enabled, "");
-            crate::ui::text_edit(
-                ui,
-                &mut slot.label,
-                crate::ui::TextEditSpec::singleline()
-                    .hint("account email/label")
-                    .width(138.0),
-            );
-            let hint = if slot.clear_saved && slot.new_key.is_empty() {
-                "clearing on Save — paste new key".to_string()
-            } else if slot.has_saved && !slot.masked_saved.is_empty() {
-                format!("saved ({}) — paste to replace", slot.masked_saved)
-            } else {
-                format!("paste key for {}", slot.label)
-            };
-            crate::ui::text_edit(
-                ui,
-                &mut slot.new_key,
-                crate::ui::TextEditSpec::singleline()
-                    .password(true)
-                    .hint(&hint)
-                    .width(172.0),
-            );
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut slot.enabled, "Enabled");
+                ui.label("Account label");
+                crate::ui::text_edit(
+                    ui, &mut slot.label,
+                    crate::ui::TextEditSpec::singleline().hint("Account label").width(130.0),
+                );
+                let (status, color) = if slot.clear_saved {
+                    ("Clearing on save".to_owned(), theme::warn())
+                } else if !slot.new_key.trim().is_empty() {
+                    ("Pending save".to_owned(), theme::accent())
+                } else {
+                    match &slot.status {
+                        SlotStatusKind::Active => ("Active".to_owned(), theme::ok()),
+                        SlotStatusKind::Standby => ("Standby".to_owned(), theme::text_secondary()),
+                        SlotStatusKind::Cooldown { remaining_secs, daily, .. } => {
+                            let kind = if *daily { "Daily limit" } else { "Rate limit" };
+                            (format!("{kind} · {}", format_cooldown_remaining(*remaining_secs)), theme::warn())
+                        }
+                        SlotStatusKind::Disabled => ("Disabled".to_owned(), theme::dim()),
+                        SlotStatusKind::Empty => ("No key saved".to_owned(), theme::dim()),
+                    }
+                };
+                ui.label(RichText::new(status).color(color).small());
+            });
+            ui.label(RichText::new("API key").color(theme::text()).strong());
+            ui.scope(|ui| {
+                let visuals = &mut ui.style_mut().visuals;
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, theme::border_strong());
+                let hint = if slot.has_saved && !slot.clear_saved {
+                    format!("Saved ({}) · paste to replace", slot.masked_saved)
+                } else {
+                    "Paste API key".to_owned()
+                };
+                crate::ui::text_edit(
+                    ui, &mut slot.new_key,
+                    crate::ui::TextEditSpec::singleline().password(true).hint(&hint)
+                        .width((ui.available_width() - 12.0).max(20.0)),
+                );
+            });
             if !slot.new_key.is_empty() {
                 slot.clear_saved = false;
             }
-            let (st_text, st_col) = if slot.clear_saved {
-                ("clearing", theme::warn())
-            } else if !slot.new_key.trim().is_empty() {
-                ("pending save", theme::accent())
-            } else {
-                match &slot.status {
-                    SlotStatusKind::Active => ("● active", theme::ok()),
-                    SlotStatusKind::Standby => ("○ standby", theme::text_secondary()),
-                    SlotStatusKind::Cooldown { remaining_secs, daily, .. } => {
-                        let kind = if *daily { "daily" } else { "limit" };
-                        return_badge_pair(ui, &format!("⏳ {} {}", format_cooldown_remaining(*remaining_secs), kind), theme::warn());
-                        ("", theme::warn())
-                    }
-                    SlotStatusKind::Disabled => ("disabled", theme::dim()),
-                    SlotStatusKind::Empty => ("empty", theme::faint()),
-                }
-            };
-            if !st_text.is_empty() {
-                ui.label(RichText::new(st_text).color(st_col).small());
-            }
             if ((slot.has_saved && !slot.clear_saved) || !slot.new_key.is_empty())
-                && ui
-                    .small_button("✕")
-                    .on_hover_text("Clear this slot's API key on Save")
-                    .clicked()
-            {
+                && ui.small_button("Clear key").clicked() {
                 slot.new_key.clear();
                 if slot.has_saved {
                     slot.clear_saved = true;
@@ -1145,10 +1150,6 @@ fn render_key_pool_section(
             }
         }
     }
-}
-
-fn return_badge_pair(ui: &mut Ui, text: &str, col: egui::Color32) {
-    ui.label(RichText::new(text).color(col).small());
 }
 
 fn render_builtin_plan_setup(
@@ -1211,7 +1212,7 @@ fn render_builtin_plan_setup(
                 ui.add_space(4.0);
             }
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Endpoint URL").small());
                 crate::ui::text_edit(
                     ui,

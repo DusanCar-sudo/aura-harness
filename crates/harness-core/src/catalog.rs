@@ -46,7 +46,7 @@ pub fn entries() -> &'static [CatalogEntry] {
         entry("filesystem", "Read and write files in workspace & home", "npx -y @modelcontextprotocol/server-filesystem /home/dusan /mnt/bigdata /mnt/agentmem", "core", "files directories io storage", false, false),
         entry("git", "Read and manipulate a git repo (append path)", "npx -y @modelcontextprotocol/server-git", "core", "git version control repo github", false, true),
         entry("puppeteer", "Drive headless browser: screenshots clicks navigation", "npx -y @modelcontextprotocol/server-puppeteer", "web", "browser screenshot scrape click navigation web automation", false, false),
-        entry("playwright", "Fast headless browser automation: tabs click DOM screenshots", "npx -y @playwright/mcp@latest", "web", "browser playwright chrome screenshot dom automation test", false, false),
+        entry("playwright", "Fast headless browser automation: tabs click DOM screenshots", "npx --yes --prefer-offline @playwright/mcp@0.0.87 --headless --isolated", "web", "browser playwright chrome screenshot dom automation test", false, false),
         entry("aura-chrome", "Drive your logged-in Chrome tabs directly via extension bridge", "node /mnt/bigdata/aura-chrome/bridge/server.mjs", "web", "chrome browser aura extension tab screenshot click dom", false, false),
         entry("context7", "Up-to-date framework & library documentation lookup", "npx -y @upstash/context7-mcp", "coding", "docs documentation sdk api library context7 react rust", false, false),
         entry("exa", "Live semantic web search & deep extraction", "npx -y exa-mcp-server", "research", "exa search ai web research scrape semantic", true, false),
@@ -60,7 +60,7 @@ pub fn entries() -> &'static [CatalogEntry] {
         // ── Game development ─────────────────────────────────────────────
         entry("gamedev-catalog", "Curated MCP for game-dev workflows & CC0 Poly Haven assets", "/home/dusan/.local/bin/aura-gamedev-mcp", "gaming", "game gamedev 3d 2d unity godot unreal bevy phaser animation sprite texture scene", false, false),
         entry("unity-editor-mcp", "Unity Editor & project asset/script MCP bridge", "/home/dusan/.local/bin/unity mcp", "gaming", "unity 3d 2d csharp game editor scene prefab", false, false),
-        entry("summer-engine", "Summer Engine game creation tools (Godot-based)", "npx -y summer-engine-mcp", "gaming", "game 3d 2d scenes nodes script asset import export summer engine", false, false),
+        entry("summer-engine", "Summer Engine editor and gameplay tools", "npx --yes --prefer-offline --package summer-engine@4.9.2 summer mcp", "gaming", "game 3d 2d scenes nodes script asset import export summer engine", false, false),
         entry("sketchfab", "Sketchfab 3D model search and download", "npx -y sketchfab-mcp", "gaming", "3d model asset sketchfab mesh texture game", true, false),
         // ── Social / communications ──────────────────────────────────────
         entry("twitter", "X/Twitter post and search", "npx -y twitter-mcp", "social", "social media twitter x post timeline tweet", true, true),

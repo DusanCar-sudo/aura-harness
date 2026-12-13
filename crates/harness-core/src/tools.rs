@@ -3,6 +3,7 @@
 use crate::api::ToolDef;
 use crate::builtins::BuiltinTool;
 use crate::error::{Error, Result};
+use crate::targets::{ExecutionTargetKind, PermissionPreset};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub enum ToolExecutor {
     /// Built-in tool shipped with the harness (shell, read, write, ...).
     Builtin(BuiltinTool),
-    /// Local command; requires user approval before each run.
+    /// Local command governed by the active permission preset.
     Command(crate::config::CommandTool),
     /// MCP tool: server name + original tool name on that server.
     Mcp { server: String, tool: String },
@@ -29,8 +30,10 @@ pub struct ToolRegistry {
     by_name: BTreeMap<String, RegisteredTool>,
     /// Built-in names: plugins/MCP can add tools, never shadow the core ones.
     builtins: HashSet<String>,
-    /// Full access mode: mutating tools run without an approval prompt.
-    auto_approve: bool,
+    /// Cloned registries in running turns follow the same permission changes.
+    permission: tokio::sync::watch::Sender<PermissionPreset>,
+    /// Execution target for built-in shell & file tools (Local default).
+    target: ExecutionTargetKind,
     /// Folder the built-in tools work in; empty means the process's own.
     cwd: PathBuf,
 }
@@ -38,7 +41,12 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     pub fn new(auto_approve: bool) -> Self {
         let mut reg = Self {
-            auto_approve,
+            permission: tokio::sync::watch::Sender::new(if auto_approve {
+                PermissionPreset::FullAccess
+            } else {
+                PermissionPreset::ConfirmMutating
+            }),
+            target: ExecutionTargetKind::Local,
             ..Self::default()
         };
         for tool in BuiltinTool::all() {
@@ -64,7 +72,40 @@ impl ToolRegistry {
     /// with `from_plugins` instead would drop the MCP tools registered into it
     /// after the servers connected.
     pub fn set_auto_approve(&mut self, on: bool) {
-        self.auto_approve = on;
+        self.set_permission(if on {
+            PermissionPreset::FullAccess
+        } else {
+            PermissionPreset::ConfirmMutating
+        });
+    }
+
+    pub fn set_permission(&mut self, preset: PermissionPreset) {
+        self.permission.send_if_modified(|current| {
+            let changed = *current != preset;
+            *current = preset;
+            changed
+        });
+    }
+
+    pub fn permission(&self) -> PermissionPreset {
+        *self.permission.borrow()
+    }
+
+    pub(crate) fn permission_updates(&self) -> tokio::sync::watch::Receiver<PermissionPreset> {
+        self.permission.subscribe()
+    }
+
+    pub fn reload_plugins(&mut self, plugins: &crate::config::Plugins) {
+        let updated = from_plugins(plugins, self.permission().auto_approve());
+        self.by_name = updated.by_name;
+    }
+
+    pub fn set_target(&mut self, target: ExecutionTargetKind) {
+        self.target = target;
+    }
+
+    pub fn target(&self) -> &ExecutionTargetKind {
+        &self.target
     }
 
     pub fn cwd(&self) -> &Path {
@@ -96,16 +137,20 @@ impl ToolRegistry {
             .ok_or_else(|| Error::ToolNotFound(name.to_string()))
     }
 
-    /// True when the tool needs an explicit user approval before running.
-    pub fn needs_approval(&self, name: &str) -> Result<bool> {
-        if self.auto_approve {
-            return Ok(false);
-        }
+    pub(crate) fn is_mutating(&self, name: &str) -> Result<bool> {
         Ok(match self.get(name)?.executor {
             ToolExecutor::Builtin(t) => t.needs_approval(),
             ToolExecutor::Command(_) => true,
             ToolExecutor::Mcp { .. } => false,
         })
+    }
+
+    pub fn is_blocked(&self, name: &str) -> Result<bool> {
+        Ok(self.permission().is_read_only() && self.is_mutating(name)?)
+    }
+
+    pub fn needs_approval(&self, name: &str) -> Result<bool> {
+        Ok(self.permission() == PermissionPreset::ConfirmMutating && self.is_mutating(name)?)
     }
 }
 
@@ -153,8 +198,8 @@ mod tests {
             },
         );
         let reg = from_plugins(&plugins, false);
-        // 9 built-ins are always present, plus the one enabled command tool.
-        assert_eq!(reg.len(), 10);
+        // All built-ins are always present, plus the one enabled command tool.
+        assert_eq!(reg.len(), BuiltinTool::all().len() + 1);
         assert!(reg.get("cmd_echo").is_ok());
         assert!(reg.get("shell").is_ok());
         assert!(matches!(
@@ -212,5 +257,33 @@ mod tests {
             },
         });
         assert!(!reg.needs_approval("mcp_mnemai_memory_search").unwrap());
+    }
+
+    #[test]
+    fn read_only_preset_blocks_mutating_tools_and_allows_readers() {
+        let mut plugins = Plugins::default();
+        plugins.cmd.insert(
+            "deploy".into(),
+            CommandTool {
+                command: "/bin/true".into(),
+                args: vec![],
+                description: "deploy".into(),
+                schema: toml::Table::new(),
+                enabled: true,
+            },
+        );
+        let mut reg = from_plugins(&plugins, true);
+        reg.set_permission(PermissionPreset::ReadOnly);
+
+        assert!(reg.is_blocked("shell").unwrap());
+        assert!(reg.is_blocked("write_file").unwrap());
+        assert!(reg.is_blocked("edit_file").unwrap());
+        assert!(reg.is_blocked("cmd_deploy").unwrap());
+        assert!(!reg.is_blocked("read_file").unwrap());
+        assert!(!reg.is_blocked("list_files").unwrap());
+        assert!(!reg.is_blocked("grep").unwrap());
+        assert!(!reg.is_blocked("glob").unwrap());
+        assert!(!reg.is_blocked("spawn_subagent").unwrap());
+        assert!(!reg.needs_approval("shell").unwrap());
     }
 }

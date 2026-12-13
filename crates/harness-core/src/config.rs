@@ -61,6 +61,61 @@ pub fn default_agents() -> Vec<AgentMemberConfig> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional model override (empty = keep current active model).
+    #[serde(default)]
+    pub model_id: String,
+    /// Optional profile-specific prompt addendum layered onto base instructions.
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default = "default_true")]
+    pub use_memory: bool,
+    #[serde(default = "default_true")]
+    pub use_skills: bool,
+    #[serde(default = "default_true")]
+    pub auto_approve: bool,
+}
+
+pub fn default_profiles() -> Vec<WorkspaceProfile> {
+    vec![
+        WorkspaceProfile {
+            id: "default".into(),
+            name: "Default".into(),
+            description: "Full access with shared AGENTMEM memory and reusable skills.".into(),
+            model_id: String::new(),
+            system_prompt: String::new(),
+            use_memory: true,
+            use_skills: true,
+            auto_approve: true,
+        },
+        WorkspaceProfile {
+            id: "coding".into(),
+            name: "Deep Coding".into(),
+            description: "Strict verification, TDD-first edits, minimal chatter.".into(),
+            model_id: String::new(),
+            system_prompt: "Prioritize minimal surgical edits, run tests and compiler checks after every change, and verify outputs before claiming completion.".into(),
+            use_memory: true,
+            use_skills: true,
+            auto_approve: true,
+        },
+        WorkspaceProfile {
+            id: "research".into(),
+            name: "Research".into(),
+            description: "Source-backed synthesis with careful fact verification.".into(),
+            model_id: String::new(),
+            system_prompt: "Cite file paths, commands, or URLs for every concrete claim. Clearly distinguish observed facts from hypotheses.".into(),
+            use_memory: true,
+            use_skills: true,
+            auto_approve: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -93,7 +148,7 @@ pub struct Config {
     pub show_hidden_files: bool,
     /// Full access: mutating tools (shell, write_file, edit_file, cmd_*)
     /// run without asking for approval first.
-    #[serde(default = "default_auto_approve")]
+    #[serde(default = "default_true")]
     pub auto_approve: bool,
     #[serde(default)]
     pub system_prompt: String,
@@ -119,6 +174,30 @@ pub struct Config {
     /// Mirror session summaries to the shared AGENTMEM store (Aura memory layer).
     #[serde(default)]
     pub agentmem_mirror: bool,
+    /// Whether the left conversations sidebar drawer is open (toggled with Ctrl+\).
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    /// Active workspace profile id (`default`, `coding`, `research`, or custom).
+    #[serde(default = "default_profile_id")]
+    pub active_profile: String,
+    /// Saved workspace profiles (model, prompt overlay, memory/skills policy).
+    #[serde(default = "default_profiles")]
+    pub profiles: Vec<WorkspaceProfile>,
+    /// Skill ids pinned for automatic full injection into normal chat turns.
+    #[serde(default)]
+    pub pinned_skills: Vec<String>,
+    /// Skill ids excluded from system-prompt discovery.
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
+    /// Active execution target id (`local-full`, `local-sandbox`, or custom SSH/aura-serve).
+    #[serde(default = "crate::targets::default_target_id")]
+    pub active_target: String,
+    /// Saved execution targets (Local, Opt-in Sandbox, Remote SSH, Remote aura-serve).
+    #[serde(default = "crate::targets::default_targets")]
+    pub targets: Vec<crate::targets::ExecutionTargetProfile>,
+    /// Active tool permission preset (FullAccess by default; ConfirmMutating & ReadOnly opt-in).
+    #[serde(default)]
+    pub permission_preset: crate::targets::PermissionPreset,
     /// Exact bytes of config.toml as we last loaded or wrote them. If the
     /// file on disk differs at save time, an external editor changed it
     /// underneath us; keep a backup instead of silently overwriting.
@@ -155,13 +234,13 @@ impl Default for Config {
             model_id: "deepseek-flash".to_string(),
             base_url: Some("https://api.deepseek.com/v1".to_string()),
             reasoning_effort: EffortChoice::High,
-            theme: ThemeChoice::Nature,
+            theme: ThemeChoice::AuraCircle,
             background_image: String::new(),
             background_opacity: default_background_opacity(),
             right_panel_tab: "files".into(),
-            project_root: String::new(),
+            project_root: "/mnt/onedata/projects".into(),
             show_hidden_files: false,
-            auto_approve: default_auto_approve(),
+            auto_approve: default_true(),
             system_prompt: String::new(),
             agent_preset: String::new(),
             lead_model_id: String::new(),
@@ -170,9 +249,63 @@ impl Default for Config {
             custom_providers: Vec::new(),
             tts_voice: default_tts_voice(),
             agentmem_mirror: true,
+            sidebar_open: true,
+            active_profile: default_profile_id(),
+            profiles: default_profiles(),
+            pinned_skills: Vec::new(),
+            disabled_skills: Vec::new(),
+            active_target: crate::targets::default_target_id(),
+            targets: crate::targets::default_targets(),
+            permission_preset: crate::targets::PermissionPreset::FullAccess,
             disk_bytes: String::new(),
         }
     }
+}
+
+impl Config {
+    /// Active execution target profile (falls back to Local Host if missing).
+    pub fn active_target_profile(&self) -> crate::targets::ExecutionTargetProfile {
+        self.targets
+            .iter()
+            .find(|t| t.id == self.active_target)
+            .cloned()
+            .or_else(|| self.targets.first().cloned())
+            .unwrap_or_else(|| crate::targets::default_targets().remove(0))
+    }
+
+    /// Effective permission preset, honoring legacy `auto_approve = false` configs.
+    pub fn effective_permission(&self) -> crate::targets::PermissionPreset {
+        match self.permission_preset {
+            crate::targets::PermissionPreset::ReadOnly => {
+                crate::targets::PermissionPreset::ReadOnly
+            }
+            crate::targets::PermissionPreset::ConfirmMutating => {
+                crate::targets::PermissionPreset::ConfirmMutating
+            }
+            crate::targets::PermissionPreset::FullAccess => {
+                if self.auto_approve {
+                    crate::targets::PermissionPreset::FullAccess
+                } else {
+                    crate::targets::PermissionPreset::ConfirmMutating
+                }
+            }
+        }
+    }
+
+    pub fn set_permission_preset(&mut self, preset: crate::targets::PermissionPreset) {
+        self.permission_preset = preset;
+        self.auto_approve = preset.auto_approve();
+        // An explicit Full Access choice supersedes the old Game Dev profile default.
+        if self.auto_approve {
+            if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == self.active_profile) {
+                profile.auto_approve = true;
+            }
+        }
+    }
+}
+
+fn default_profile_id() -> String {
+    "default".to_string()
 }
 
 fn default_background_opacity() -> f32 {
@@ -183,18 +316,36 @@ fn default_tts_voice() -> String {
     "mimo_default".to_string()
 }
 
-/// Default to full access: the agent runs tools without an approval prompt.
-/// Users who want the gate back can turn this off in Settings.
-fn default_auto_approve() -> bool {
-    true
-}
-
 /// Which look to wear. The palettes themselves live in the app crate.
+///
+/// The first 10 entries are the canonical **Aura Circle Studio** worlds; the
+/// remaining 9 are preserved legacy themes so existing `config.toml` files
+/// keep loading cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeChoice {
+    // ---- Aura Circle Studio (10 canonical worlds) ----
     #[default]
-    #[serde(rename = "nature")]
+    #[serde(rename = "aura-circle")]
+    AuraCircle,
+    #[serde(rename = "nature", alias = "aura-nature")]
     Nature,
+    #[serde(rename = "atelier-paper")]
+    AtelierPaper,
+    #[serde(rename = "copper-basalt")]
+    CopperBasalt,
+    #[serde(rename = "kyoto-vermilion")]
+    KyotoVermilion,
+    #[serde(rename = "saffron-indigo")]
+    SaffronIndigo,
+    #[serde(rename = "porcelain-cobalt")]
+    PorcelainCobalt,
+    #[serde(rename = "espresso-rose")]
+    EspressoRose,
+    #[serde(rename = "arctic-lime")]
+    ArcticLime,
+    #[serde(rename = "plum-amber")]
+    PlumAmber,
+    // ---- Classic / Legacy palettes (preserved for config.toml compatibility) ----
     #[serde(rename = "midnight")]
     Midnight,
     #[serde(rename = "chatgpt")]
@@ -216,10 +367,25 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    /// Every theme, in the order the picker shows them.
-    pub fn all() -> [ThemeChoice; 10] {
+    /// The 10 canonical Aura Circle Studio themes (3 Classics + 7 Material Worlds).
+    pub fn studio_themes() -> [ThemeChoice; 10] {
         [
+            ThemeChoice::AuraCircle,
             ThemeChoice::Nature,
+            ThemeChoice::AtelierPaper,
+            ThemeChoice::CopperBasalt,
+            ThemeChoice::KyotoVermilion,
+            ThemeChoice::SaffronIndigo,
+            ThemeChoice::PorcelainCobalt,
+            ThemeChoice::EspressoRose,
+            ThemeChoice::ArcticLime,
+            ThemeChoice::PlumAmber,
+        ]
+    }
+
+    /// The 9 preserved Classic / Legacy palettes.
+    pub fn legacy_themes() -> [ThemeChoice; 9] {
+        [
             ThemeChoice::Midnight,
             ThemeChoice::ChatGpt,
             ThemeChoice::Ember,
@@ -232,10 +398,115 @@ impl ThemeChoice {
         ]
     }
 
+    /// Every theme, Aura Studio first followed by Legacy.
+    pub fn all() -> [ThemeChoice; 19] {
+        [
+            ThemeChoice::AuraCircle,
+            ThemeChoice::Nature,
+            ThemeChoice::AtelierPaper,
+            ThemeChoice::CopperBasalt,
+            ThemeChoice::KyotoVermilion,
+            ThemeChoice::SaffronIndigo,
+            ThemeChoice::PorcelainCobalt,
+            ThemeChoice::EspressoRose,
+            ThemeChoice::ArcticLime,
+            ThemeChoice::PlumAmber,
+            ThemeChoice::Midnight,
+            ThemeChoice::ChatGpt,
+            ThemeChoice::Ember,
+            ThemeChoice::Ocean,
+            ThemeChoice::Dracula,
+            ThemeChoice::Retro,
+            ThemeChoice::Paper,
+            ThemeChoice::Solarized,
+            ThemeChoice::Graphite,
+        ]
+    }
+
+    /// True for the 10 canonical Aura Circle Studio themes.
+    pub fn is_studio(self) -> bool {
+        matches!(
+            self,
+            ThemeChoice::AuraCircle
+                | ThemeChoice::Nature
+                | ThemeChoice::AtelierPaper
+                | ThemeChoice::CopperBasalt
+                | ThemeChoice::KyotoVermilion
+                | ThemeChoice::SaffronIndigo
+                | ThemeChoice::PorcelainCobalt
+                | ThemeChoice::EspressoRose
+                | ThemeChoice::ArcticLime
+                | ThemeChoice::PlumAmber
+        )
+    }
+
+    /// Stable machine slug (matches serde name, CLI `/theme`, and `AURA_HARNESS_THEME`).
+    pub fn slug(self) -> &'static str {
+        match self {
+            ThemeChoice::AuraCircle => "aura-circle",
+            ThemeChoice::Nature => "nature",
+            ThemeChoice::AtelierPaper => "atelier-paper",
+            ThemeChoice::CopperBasalt => "copper-basalt",
+            ThemeChoice::KyotoVermilion => "kyoto-vermilion",
+            ThemeChoice::SaffronIndigo => "saffron-indigo",
+            ThemeChoice::PorcelainCobalt => "porcelain-cobalt",
+            ThemeChoice::EspressoRose => "espresso-rose",
+            ThemeChoice::ArcticLime => "arctic-lime",
+            ThemeChoice::PlumAmber => "plum-amber",
+            ThemeChoice::Midnight => "midnight",
+            ThemeChoice::ChatGpt => "chatgpt",
+            ThemeChoice::Retro => "retro",
+            ThemeChoice::Paper => "paper",
+            ThemeChoice::Ember => "ember",
+            ThemeChoice::Ocean => "ocean",
+            ThemeChoice::Dracula => "dracula",
+            ThemeChoice::Solarized => "solarized",
+            ThemeChoice::Graphite => "graphite",
+        }
+    }
+
+    /// Resolve a user-typed slug, label, or alias into a `ThemeChoice`.
+    pub fn from_slug(raw: &str) -> Option<ThemeChoice> {
+        let key = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        match key.as_str() {
+            "aura-circle" | "circle" | "obsidian" | "default" | "reset" => {
+                Some(ThemeChoice::AuraCircle)
+            }
+            "nature" | "aura-nature" | "forest" => Some(ThemeChoice::Nature),
+            "atelier-paper" | "atelier" | "vellum" => Some(ThemeChoice::AtelierPaper),
+            "copper-basalt" | "copper" | "basalt" => Some(ThemeChoice::CopperBasalt),
+            "kyoto-vermilion" | "kyoto" | "vermilion" => Some(ThemeChoice::KyotoVermilion),
+            "saffron-indigo" | "saffron" | "indigo" => Some(ThemeChoice::SaffronIndigo),
+            "porcelain-cobalt" | "porcelain" | "cobalt" => Some(ThemeChoice::PorcelainCobalt),
+            "espresso-rose" | "espresso" | "rose" => Some(ThemeChoice::EspressoRose),
+            "arctic-lime" | "arctic" | "lime" => Some(ThemeChoice::ArcticLime),
+            "plum-amber" | "plum" | "amber" => Some(ThemeChoice::PlumAmber),
+            "midnight" | "blueprint" | "matrix" => Some(ThemeChoice::Midnight),
+            "chatgpt" | "gpt" | "openai" | "zinc" | "neutral" => Some(ThemeChoice::ChatGpt),
+            "retro" => Some(ThemeChoice::Retro),
+            "paper" | "cream" | "gruvbox" => Some(ThemeChoice::Paper),
+            "ember" => Some(ThemeChoice::Ember),
+            "ocean" | "cyan-grid" => Some(ThemeChoice::Ocean),
+            "dracula" => Some(ThemeChoice::Dracula),
+            "solarized" => Some(ThemeChoice::Solarized),
+            "graphite" => Some(ThemeChoice::Graphite),
+            _ => None,
+        }
+    }
+
     /// Label for the theme picker.
     pub fn label(self) -> &'static str {
         match self {
+            ThemeChoice::AuraCircle => "Aura Circle",
             ThemeChoice::Nature => "Aura Nature",
+            ThemeChoice::AtelierPaper => "Atelier Paper",
+            ThemeChoice::CopperBasalt => "Copper Basalt",
+            ThemeChoice::KyotoVermilion => "Kyoto Vermilion",
+            ThemeChoice::SaffronIndigo => "Saffron Indigo",
+            ThemeChoice::PorcelainCobalt => "Porcelain Cobalt",
+            ThemeChoice::EspressoRose => "Espresso Rose",
+            ThemeChoice::ArcticLime => "Arctic Lime",
+            ThemeChoice::PlumAmber => "Plum Amber",
             ThemeChoice::Midnight => "Midnight",
             ThemeChoice::ChatGpt => "ChatGPT",
             ThemeChoice::Retro => "Retro",
@@ -248,27 +519,40 @@ impl ThemeChoice {
         }
     }
 
-    /// One-line promise of what the theme looks like (shown in the picker).
+    /// One-line tagline shown in the swatch grid and hover hints.
     pub fn hint(self) -> &'static str {
         match self {
-            ThemeChoice::Nature => "forest dark, gold accent",
-            ThemeChoice::Midnight => "cool navy, ice-blue accent",
-            ThemeChoice::ChatGpt => "neutral dark, clean slate with subtle emerald",
-            ThemeChoice::Retro => "near-black, magenta accent",
-            ThemeChoice::Paper => "warm cream, brass accent",
-            ThemeChoice::Ember => "charcoal, ember-orange accent",
-            ThemeChoice::Ocean => "abyss teal, aqua accent",
-            ThemeChoice::Dracula => "aubergine, candy-pink accent",
-            ThemeChoice::Solarized => "solarized light, blue accent",
-            ThemeChoice::Graphite => "neutral light, steel accent",
+            ThemeChoice::AuraCircle => "Obsidian · Warm Ivory",
+            ThemeChoice::Nature => "Forest · Botanical Sage",
+            ThemeChoice::AtelierPaper => "Light · Cotton Vellum",
+            ThemeChoice::CopperBasalt => "Basalt · Burnished Copper",
+            ThemeChoice::KyotoVermilion => "Lacquer · Matcha & Red",
+            ThemeChoice::SaffronIndigo => "Indigo · Saffron & Ice",
+            ThemeChoice::PorcelainCobalt => "Light · Klein Cobalt",
+            ThemeChoice::EspressoRose => "Umber · Rose Gold",
+            ThemeChoice::ArcticLime => "Titanium · Acid Lime",
+            ThemeChoice::PlumAmber => "Aubergine · Honey Amber",
+            ThemeChoice::Midnight => "Cool navy · Ice-blue accent",
+            ThemeChoice::ChatGpt => "Neutral dark · Subtle emerald",
+            ThemeChoice::Retro => "Near-black · Magenta accent",
+            ThemeChoice::Paper => "Warm cream · Brass accent",
+            ThemeChoice::Ember => "Charcoal · Ember-orange accent",
+            ThemeChoice::Ocean => "Abyss teal · Aqua accent",
+            ThemeChoice::Dracula => "Aubergine · Candy-pink accent",
+            ThemeChoice::Solarized => "Solarized light · Blue accent",
+            ThemeChoice::Graphite => "Neutral light · Steel accent",
         }
     }
 
-    /// True for the light themes (the picker groups them after the dark ones).
+    /// True for dark-surface themes; false for light-surface themes.
     pub fn is_dark(self) -> bool {
         !matches!(
             self,
-            ThemeChoice::Paper | ThemeChoice::Solarized | ThemeChoice::Graphite
+            ThemeChoice::AtelierPaper
+                | ThemeChoice::PorcelainCobalt
+                | ThemeChoice::Paper
+                | ThemeChoice::Solarized
+                | ThemeChoice::Graphite
         )
     }
 }
@@ -443,7 +727,7 @@ const PLUGINS_HEADER: &str = "\
 # Aura Harness plugins - MCP servers and local command tools.
 #
 #   [mcp.<name>]  the server's tools appear to the model as mcp_<name>_<tool>
-#   [cmd.<name>]  appears as cmd_<name>; every run asks for your approval
+#   [cmd.<name>]  appears as cmd_<name>; follows the active permission preset
 #
 # Add servers from Settings -> Plugins, or edit this file by hand.
 
@@ -529,7 +813,7 @@ pub fn split_args(raw: &str) -> Vec<String> {
 #[derive(serde::Deserialize)]
 struct AuraMcpJson {
     #[serde(rename = "mcpServers", default)]
-    servers: std::collections::BTreeMap<String, AuraMcpServer>,
+    servers: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -546,43 +830,34 @@ struct AuraMcpServer {
 /// Empty (not an error) when the file is absent — the normal case on a machine
 /// that never ran Aura Code.
 pub fn aura_code_servers() -> Vec<(String, McpServer)> {
-    let mut out = Vec::new();
-    // Legacy: ~/.aura/mcp.json (same file aura-code uses)
-    out.extend(aura_code_servers_in(&aura_home()));
-    // Also: home dir (legacy fallback)
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    if let Some(home) = home {
-        out.extend(aura_code_servers_in(&home));
-    }
-    out
+    read_aura_code_servers(&aura_home().join("mcp.json"))
 }
 
-/// [`aura_code_servers`] against an explicit home, so it can be tested without
-/// touching the process environment.
+/// Read the default shared MCP file under an explicit user home.
 pub fn aura_code_servers_in(home: &Path) -> Vec<(String, McpServer)> {
-    let path = home.join(".aura/mcp.json");
+    read_aura_code_servers(&home.join(".aura/mcp.json"))
+}
+
+fn read_aura_code_servers(path: &Path) -> Vec<(String, McpServer)> {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
     let Ok(parsed) = serde_json::from_str::<AuraMcpJson>(&text) else {
         return Vec::new();
     };
-    parsed
-        .servers
-        .into_iter()
-        .map(|(name, s)| {
-            (
-                normalize_name(&name),
-                McpServer {
-                    command: s.command,
-                    args: s.args,
-                    env: s.env,
-                    enabled: true,
-                startup: Default::default(),
-                },
-            )
-        })
-        .collect()
+    parsed.servers.into_iter().filter_map(|(name, spec)| {
+        let s = serde_json::from_value::<AuraMcpServer>(spec).ok()?;
+        if validate_mcp_command(&s.command, &s.args).is_err() {
+            return None;
+        }
+        Some((normalize_name(&name), McpServer {
+            command: s.command,
+            args: s.args,
+            env: s.env,
+            enabled: true,
+            startup: Default::default(),
+        }))
+    }).collect()
 }
 
 /// Load all keys from the universal Aura .env file. Returns a map of
@@ -799,7 +1074,7 @@ pub const PLUGINS_TEMPLATE: &str = r#"# Aura Harness plugins — MCP servers and
 #
 # Everything declared here is offered to the model as a callable tool:
 #   [mcp.<name>]  ->  tools appear as mcp_<name>_<tool>
-#   [cmd.<name>]  ->  appears as cmd_<name>, and each run asks you to approve
+#   [cmd.<name>]  ->  appears as cmd_<name>, and uses the active permission preset
 #
 # After editing, use Settings -> Reconnect (or restart the app).
 
@@ -998,8 +1273,36 @@ mod tests {
         assert!(loaded.show_hidden_files, "hidden-files preference must survive a save/load");
         // A config written before the key existed must default to off.
         assert!(!Config::default().show_hidden_files);
+        assert!(Config::default().sidebar_open);
+        assert_eq!(Config::default().theme, ThemeChoice::AuraCircle);
         std::env::remove_var("AURA_HARNESS_HOME");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn all_studio_and_legacy_themes_round_trip_and_keep_legacy_configs_valid() {
+        assert_eq!(
+            ThemeChoice::studio_themes().len() + ThemeChoice::legacy_themes().len(),
+            ThemeChoice::all().len()
+        );
+        for choice in ThemeChoice::all() {
+            assert_eq!(ThemeChoice::from_slug(choice.slug()), Some(choice));
+            let mut c = Config::default();
+            c.theme = choice;
+            let raw = toml::to_string(&c).unwrap();
+            let parsed: Config = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.theme, choice);
+        }
+        // Alias + legacy TOML compatibility.
+        let alias_cfg: Config = toml::from_str("theme = \"aura-nature\"\n").unwrap();
+        assert_eq!(alias_cfg.theme, ThemeChoice::Nature);
+        let ember_cfg: Config = toml::from_str("theme = \"ember\"\n").unwrap();
+        assert_eq!(ember_cfg.theme, ThemeChoice::Ember);
+        assert!(ember_cfg.sidebar_open, "missing sidebar_open must default true");
+        let closed_cfg: Config = toml::from_str("sidebar_open = false\n").unwrap();
+        assert!(!closed_cfg.sidebar_open);
+        assert_eq!(closed_cfg.active_profile, "default");
+        assert_eq!(closed_cfg.profiles.len(), 3);
     }
 
     #[test]
@@ -1122,6 +1425,7 @@ mod tests {
             dir.join(".aura/mcp.json"),
             r#"{"mcpServers":{
                 "my-unity": {"command":"unity","args":["mcp"]},
+                "remote": {"url":"https://example.test/mcp"},
                 "plain": {"command":"/bin/tool","args":[],"env":{"K":"v"}}
             }}"#,
         )

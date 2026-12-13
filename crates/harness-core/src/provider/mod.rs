@@ -5,6 +5,7 @@
 //! through that one table.
 
 pub mod anthropic;
+pub mod codex;
 pub mod descriptors;
 pub mod google;
 

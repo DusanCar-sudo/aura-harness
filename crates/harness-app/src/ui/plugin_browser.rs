@@ -92,16 +92,13 @@ pub fn show(ui: &mut Ui, state: &mut BrowserState<'_>) -> Option<BrowserAction> 
     let machine_empty = machine.is_empty();
     if !machine.is_empty() {
         ui.label(
-            RichText::new("Detected on this machine (~/.aura/mcp.json)")
-                .color(theme::ok())
+            RichText::new("Available from Aura Code")
+                .color(theme::text())
                 .strong(),
         );
         for server in machine {
-            if add_row(ui, &server.name, &server.summary()) {
-                action = Some(BrowserAction::Add {
-                    name: server.name.clone(),
-                    line: server.launch_line(),
-                });
+            if add_row(ui, &server.name, server.summary()) {
+                action = Some(BrowserAction::AddJson(vec![(server.name.clone(), server.server.clone())]));
             }
         }
         ui.add_space(6.0);
@@ -165,19 +162,16 @@ pub fn show(ui: &mut Ui, state: &mut BrowserState<'_>) -> Option<BrowserAction> 
             .color(theme::dim())
             .small(),
     );
-    ui.horizontal(|ui| {
+    // Button first (right-to-left) so the field takes only what is left and the
+    // row can never be wider than the panel — an over-wide row is what made the
+    // resizable side panel snap back like a rubber band.
+    let row_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_w, 24.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
         let parsed_json = online::parse_mcp_json_snippet(state.line);
         let is_url = online::looks_like_github_url(state.line);
-        let field = crate::ui::text_edit(
-            ui,
-            state.line,
-            crate::ui::TextEditSpec::singleline()
-                .hint(r#"npx -y pkg  ·  https://github.com/owner/repo  ·  {"mcpServers":{...}}"#)
-                .width(f32::INFINITY),
-        );
-        let submitted = field.lost_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && !state.line.trim().is_empty();
         let button_label = if parsed_json.is_some() {
             "Import JSON"
         } else if is_url {
@@ -185,7 +179,19 @@ pub fn show(ui: &mut Ui, state: &mut BrowserState<'_>) -> Option<BrowserAction> 
         } else {
             "Add"
         };
-        if ui.button(button_label).clicked() || submitted {
+        let clicked = ui.button(button_label).clicked();
+        let field_w = (ui.available_width() - 6.0).max(60.0);
+        let field = crate::ui::text_edit(
+            ui,
+            state.line,
+            crate::ui::TextEditSpec::singleline()
+                .hint(r#"npx -y pkg · github URL · mcpServers JSON"#)
+                .width(field_w),
+        );
+        let submitted = field.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !state.line.trim().is_empty();
+        if clicked || submitted {
             if let Some(servers) = parsed_json {
                 action = Some(BrowserAction::AddJson(servers));
             } else if is_url {

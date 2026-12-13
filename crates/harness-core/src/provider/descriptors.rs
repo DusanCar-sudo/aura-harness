@@ -20,6 +20,7 @@ use crate::config::CustomProvider;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransportClass {
     Anthropic,
+    Codex,
     Google,
     OpenAiCompatible,
 }
@@ -115,6 +116,17 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         model_strip: true,
     },
     ProviderDescriptor {
+        family: "ovhcloud",
+        display_name: "OVHcloud AI Endpoints",
+        prefixes: &["ovhcloud/"],
+        bare_prefixes: &[],
+        api_key_env: &["OVH_AI_ENDPOINTS_ACCESS_TOKEN"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
+        base_url_env: &["OVH_AI_ENDPOINTS_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
         family: "cloudflare",
         display_name: "Cloudflare Workers AI",
         prefixes: &["cloudflare/", "cf/"],
@@ -145,6 +157,17 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         transport: TransportClass::OpenAiCompatible,
         base_url: Some("https://api.kilocode.ai/api/openrouter"),
         base_url_env: &["KILOCODE_BASE_URL"],
+        model_strip: true,
+    },
+    ProviderDescriptor {
+        family: "nexrouter",
+        display_name: "NexRouter",
+        prefixes: &["nexrouter/"],
+        bare_prefixes: &[],
+        api_key_env: &["NEXROUTER_API_KEY"],
+        transport: TransportClass::OpenAiCompatible,
+        base_url: Some("https://api.nexrouter.ai/v1"),
+        base_url_env: &["NEXROUTER_BASE_URL"],
         model_strip: true,
     },
     ProviderDescriptor {
@@ -182,6 +205,17 @@ pub const KNOWN_PROVIDERS: &[ProviderDescriptor] = &[
         model_strip: true,
     },
     // ── OpenAI-compatible vendors ──────────────────────────────────────────
+    ProviderDescriptor {
+        family: "codex",
+        display_name: "ChatGPT (subscription)",
+        prefixes: &["codex/"],
+        bare_prefixes: &[],
+        api_key_env: &[],
+        transport: TransportClass::Codex,
+        base_url: None,
+        base_url_env: &[],
+        model_strip: true,
+    },
     ProviderDescriptor {
         family: "openai",
         display_name: "OpenAI",
@@ -599,6 +633,9 @@ pub fn get_api_key_for_model(model_id: &str) -> Option<String> {
         return crate::keypool::select_key_for_env(c.api_key_env.trim());
     }
     let desc = descriptor_for(model_id)?;
+    if desc.transport == TransportClass::Codex {
+        return crate::provider::codex::has_login_account().then(|| "codex-oauth".to_owned());
+    }
     let lower = model_id.to_lowercase();
     if desc.family == "opencode"
         && (lower.starts_with("go-anthropic/") || lower.starts_with("opencode-go/"))
@@ -745,6 +782,8 @@ mod tests {
 
     #[test]
     fn families_and_prefixes_route() {
+        assert_eq!(provider_family("ovhcloud/gpt-oss-120b"), "ovhcloud");
+        assert_eq!(strip_routing_prefix("ovhcloud/gpt-oss-120b"), "gpt-oss-120b");
         assert_eq!(provider_family("openrouter/anthropic/claude-3.5-sonnet"), "openrouter");
         assert_eq!(provider_family("kilocode/kilo-auto/free"), "kilocode");
         assert_eq!(provider_family("kilo-auto/free"), "kilocode");
@@ -783,6 +822,10 @@ mod tests {
 
     #[test]
     fn transports_are_selected() {
+        assert_eq!(detect_provider_kind("codex/gpt-5.3-codex"), TransportClass::Codex);
+        assert_eq!(provider_family("codex/gpt-5.3-codex"), "codex");
+        assert_eq!(strip_routing_prefix("codex/gpt-5.3-codex"), "gpt-5.3-codex");
+        assert_eq!(detect_provider_kind("meta/llama-4-maverick"), TransportClass::OpenAiCompatible);
         assert_eq!(detect_provider_kind("claude-sonnet-4"), TransportClass::Anthropic);
         assert_eq!(detect_provider_kind("gemini-2.5-pro"), TransportClass::Google);
         assert_eq!(detect_provider_kind("claude/sonnet"), TransportClass::Anthropic);

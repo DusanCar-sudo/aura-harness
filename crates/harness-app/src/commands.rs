@@ -47,6 +47,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Modes",
     },
     CommandSpec {
+        id: "/plan",
+        label: "Plan Studio",
+        description: "Open tactile drafting sheet, n8n flow nodes & Mattermost/Telegram dispatch",
+        category: "Modes",
+    },
+    CommandSpec {
         id: "/id",
         label: "Show session ID",
         description: "Current chat ID",
@@ -131,6 +137,36 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Model / API",
     },
     CommandSpec {
+        id: "/target",
+        label: "Execution target",
+        description: "Switch Local, Sandbox, Remote SSH, or aura-serve target",
+        category: "Workspace",
+    },
+    CommandSpec {
+        id: "/perms",
+        label: "Permission preset",
+        description: "Switch Full Access, Confirm Mutating, or Read-Only mode",
+        category: "Workspace",
+    },
+    CommandSpec {
+        id: "/cron",
+        label: "Automations & Cron",
+        description: "Open the Visual Cron & Automations Studio",
+        category: "Workflows",
+    },
+    CommandSpec {
+        id: "/channels",
+        label: "Channels Hub",
+        description: "Open Telegram, Mattermost, WhatsApp, Email & Webhooks Hub",
+        category: "Workflows",
+    },
+    CommandSpec {
+        id: "/image",
+        label: "Image Studio",
+        description: "Open Image Generation & Editing Studio (Local SDXS-512, Gemini, OpenAI)",
+        category: "Workflows",
+    },
+    CommandSpec {
         id: "/workflows",
         label: "List workflows",
         description: "All saved workflows",
@@ -140,6 +176,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: "/workflow",
         label: "Create workflow",
         description: "Multi-step workflow",
+        category: "Workflows",
+    },
+    CommandSpec {
+        id: "/goal",
+        label: "Goal",
+        description: "Show / set / clear the project goal",
         category: "Workflows",
     },
     CommandSpec {
@@ -810,6 +852,10 @@ impl App {
                 self.new_session();
                 self.note("New chat", vec![self.session_id_line()]);
             }
+            "plan" => {
+                self.view = View::Chat;
+                self.workspace_mode = crate::ui::editor::WorkspaceMode::Plan;
+            }
             "sessions" => {
                 let mut lines = Vec::new();
                 for h in self.sessions.iter().take(60) {
@@ -946,21 +992,23 @@ impl App {
             }
             "provider" => self.open_model_factory(),
             "apikey" => {
+                let model = self.current_model_id();
                 if arg.trim().is_empty() {
-                    self.view = View::Settings;
-                    self.note("API key", vec!["Paste it in Settings → Access key.".into()]);
-                } else {
-                    match harness_core::config::store_api_key(arg.trim()) {
+                    self.open_model_factory();
+                } else if arg.trim().chars().any(char::is_whitespace) || arg.trim().chars().any(char::is_control) {
+                    self.note_error("Could not save the key", vec!["Paste only the key, without spaces.".into()]);
+                } else if let Some(env) = harness_core::provider::api_envs_for_model(&model).first() {
+                    match harness_core::keypool::upsert_single_key(env, arg.trim(), None) {
                         Ok(()) => {
-                            self.api_key = Some(arg.trim().to_string());
-                            self.key_input = arg.trim().to_string();
-                            self.note(
-                                "API key saved",
-                                vec!["Persisted to the harness credentials file.".into()],
-                            );
+                            self.engine = None;
+                            self.model_factory.load_pool_for_env(env);
+                            self.model_factory.refresh_all_pool_summaries(&self.config.custom_providers);
+                            self.note("API key saved", vec![format!("Saved to the {env} provider pool.")]);
                         }
                         Err(e) => self.note_error("Could not save the key", vec![e.to_string()]),
                     }
+                } else {
+                    self.note_error("No API key slot for this model", vec!["Select a provider in Model Factory.".into()]);
                 }
             }
             "effort" => {
@@ -989,11 +1037,112 @@ impl App {
                 }
             }
             "theme" | "themes" => self.command_theme(&arg),
+            "blank" | "blank-slate" | "clean-room" => {
+                self.toggle_blank_slate();
+                self.view = View::Chat;
+            }
+            "memory" | "mem" => {
+                self.memory_studio.reload();
+                self.view = View::Memory;
+            }
+            "skills" => {
+                let wd = self.workspace_dir();
+                self.skills_studio.reload(Some(&wd));
+                self.view = View::Skills;
+            }
+            "cron" | "automations" => {
+                self.cron_studio.reload();
+                self.channels_hub.reload();
+                self.view = View::Cron;
+            }
+            "channels" | "channel" => {
+                self.channels_hub.reload();
+                self.view = View::Channels;
+            }
+            "image" | "images" | "imagine" => {
+                self.image_studio.reload();
+                self.probe_local_sdxs_async();
+                if !arg.trim().is_empty() {
+                    self.image_studio.prompt = arg.trim().to_string();
+                }
+                self.view = View::Images;
+            }
+            "target" | "targets" => {
+                let q = arg.trim();
+                if q.is_empty() {
+                    let active_id = self.config.active_target.clone();
+                    let targets = self.config.targets.clone();
+                    self.targets_modal.open_for(&active_id, &targets);
+                } else {
+                    match self.activate_target_by_query(q) {
+                        Ok(name) => self.note("Execution target switched", vec![name]),
+                        Err(e) => self.note_error(e, vec!["Use /target to open the switcher, or /target local | sandbox.".into()]),
+                    }
+                }
+            }
+            "perms" | "permissions" => {
+                let q = arg.trim();
+                if q.is_empty() {
+                    let p = self.config.effective_permission();
+                    self.note(
+                        format!("Permission preset: {}", p.label()),
+                        vec![
+                            p.description().into(),
+                            "Switch with: /perms full | /perms confirm | /perms readonly".into(),
+                        ],
+                    );
+                } else if let Some(preset) = harness_core::targets::PermissionPreset::from_slug(q) {
+                    self.set_permission_preset(preset);
+                    self.note(
+                        format!("Permission preset: {}", preset.label()),
+                        vec![preset.description().into()],
+                    );
+                } else {
+                    self.note_error(
+                        format!("Unknown permission preset “{q}”"),
+                        vec!["Use /perms full, /perms confirm, or /perms readonly.".into()],
+                    );
+                }
+            }
+            "profile" => {
+                let target = arg.trim();
+                if target.is_empty() {
+                    let lines = self
+                        .config
+                        .profiles
+                        .iter()
+                        .map(|p| {
+                            let mark = if p.id == self.config.active_profile {
+                                "▸"
+                            } else {
+                                " "
+                            };
+                            format!("{mark} {:<10} {} — {}", p.id, p.name, p.description)
+                        })
+                        .collect();
+                    self.note("Workspace profiles", lines);
+                } else if self.config.profiles.iter().any(|p| p.id == target) {
+                    self.apply_profile(target);
+                } else {
+                    self.note_error(
+                        format!("Unknown profile “{target}”"),
+                        vec![format!(
+                            "Known: {}",
+                            self.config
+                                .profiles
+                                .iter()
+                                .map(|p| p.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )],
+                    );
+                }
+            }
             "approve" => {
                 let next = match arg.trim() {
                     "off" => false,
                     "all" | "on" => true,
-                    "" => !self.config.auto_approve,
+                    "" => !self.config.effective_permission().auto_approve(),
                     other => {
                         self.note_error(
                             format!("Unknown /approve argument “{other}”"),
@@ -1002,18 +1151,13 @@ impl App {
                         return true;
                     }
                 };
-                self.config.auto_approve = next;
-                self.registry = harness_core::tools::from_plugins(&self.plugins, next);
-                let _ = self.config.save();
-                self.note(
-                    "Auto-approve",
-                    vec![if next {
-                        "ON — tools run without asking. Dangerous commands are still blocked."
-                            .into()
-                    } else {
-                        "OFF — mutating tools ask for approval again.".into()
-                    }],
-                );
+                let preset = if next {
+                    harness_core::targets::PermissionPreset::FullAccess
+                } else {
+                    harness_core::targets::PermissionPreset::ConfirmMutating
+                };
+                self.set_permission_preset(preset);
+                self.note(preset.label(), vec![preset.description().into()]);
             }
             "speak" => {
                 self.speak_replies = !self.speak_replies;
@@ -1118,9 +1262,9 @@ impl App {
             return;
         }
         let choice = if name == "reset" || name == "default" {
-            Some(ThemeChoice::Nature)
+            Some(ThemeChoice::AuraCircle)
         } else {
-            theme_from_name(&name)
+            ThemeChoice::from_slug(&name)
         };
         match choice {
             Some(choice) => {
@@ -1200,8 +1344,7 @@ impl App {
                 .display()
                 .to_string();
             let model = self.current_model_id();
-            let key = harness_core::provider::get_api_key_for_model(&model)
-                .or_else(|| self.api_key.clone());
+            let key = harness_core::provider::get_api_key_for_model(&model);
             let base = harness_core::provider::base_url_for(&model);
             self.engine = Some(crate::engine_bridge::EngineBridge::start(
                 root, model, key, base,
@@ -1347,34 +1490,7 @@ fn effort_from(arg: &str) -> Option<EffortChoice> {
 
 /// The stable id a theme is saved under (the serde name).
 fn theme_key(theme: ThemeChoice) -> &'static str {
-    match theme {
-        ThemeChoice::Nature => "nature",
-        ThemeChoice::Midnight => "midnight",
-        ThemeChoice::ChatGpt => "chatgpt",
-        ThemeChoice::Retro => "retro",
-        ThemeChoice::Paper => "paper",
-        ThemeChoice::Ember => "ember",
-        ThemeChoice::Ocean => "ocean",
-        ThemeChoice::Dracula => "dracula",
-        ThemeChoice::Solarized => "solarized",
-        ThemeChoice::Graphite => "graphite",
-    }
-}
-
-fn theme_from_name(name: &str) -> Option<ThemeChoice> {
-    match name.trim().to_lowercase().as_str() {
-        "nature" | "forest" | "default" => Some(ThemeChoice::Nature),
-        "midnight" | "blueprint" | "matrix" => Some(ThemeChoice::Midnight),
-        "chatgpt" | "gpt" | "openai" | "zinc" | "neutral" => Some(ThemeChoice::ChatGpt),
-        "retro" => Some(ThemeChoice::Retro),
-        "paper" | "cream" | "gruvbox" => Some(ThemeChoice::Paper),
-        "ember" => Some(ThemeChoice::Ember),
-        "ocean" | "cyan-grid" => Some(ThemeChoice::Ocean),
-        "dracula" => Some(ThemeChoice::Dracula),
-        "solarized" => Some(ThemeChoice::Solarized),
-        "graphite" => Some(ThemeChoice::Graphite),
-        _ => None,
-    }
+    theme.slug()
 }
 
 #[cfg(test)]

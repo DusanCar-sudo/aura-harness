@@ -63,16 +63,17 @@ pub fn player_available() -> bool {
 }
 
 /// Providers that will be tried for speech-to-text, in order.
+/// Groq Whisper Turbo comes first for sub-300ms latency; Xiaomi MiMo is fallback.
 pub fn stt_providers() -> Vec<&'static str> {
     let mut out = Vec::new();
     if std::env::var("PARAKEET_BASE_URL").ok().filter(|v| !v.trim().is_empty()).is_some() {
         out.push("Parakeet (local)");
     }
-    if has_key(&["XIAOMI_API_KEY"]) {
-        out.push("Xiaomi MiMo ASR");
-    }
     if has_key(&["GROQ_API_KEY"]) {
         out.push("Groq Whisper");
+    }
+    if has_key(&["XIAOMI_API_KEY"]) {
+        out.push("Xiaomi MiMo ASR");
     }
     if has_key(&["OPENAI_API_KEY"]) {
         out.push("OpenAI Whisper");
@@ -84,13 +85,14 @@ pub fn stt_providers() -> Vec<&'static str> {
 }
 
 /// Providers that will be tried for text-to-speech, in order.
+/// ElevenLabs Flash v2.5 comes first (~130-180ms TTFA); MiMo & OpenAI are fallbacks.
 pub fn tts_providers() -> Vec<&'static str> {
     let mut out = Vec::new();
+    if has_key(&["ELEVENLABS_API_KEY"]) {
+        out.push("ElevenLabs Flash v2.5");
+    }
     if has_key(&["XIAOMI_API_KEY"]) {
         out.push("Xiaomi MiMo TTS");
-    }
-    if has_key(&["ELEVENLABS_API_KEY"]) {
-        out.push("ElevenLabs");
     }
     if has_key(&["OPENAI_API_KEY"]) {
         out.push("OpenAI TTS");
@@ -428,8 +430,8 @@ pub async fn synthesize(http: &reqwest::Client, text: &str, voice: &str) -> Resu
     let mut errors = Vec::new();
     for provider in providers {
         let result = match provider {
+            "ElevenLabs Flash v2.5" | "ElevenLabs" => tts_elevenlabs(http, text, voice).await,
             "Xiaomi MiMo TTS" => tts_mimo(http, text, voice).await,
-            "ElevenLabs" => tts_elevenlabs(http, text, voice).await,
             "OpenAI TTS" => tts_openai(http, text, voice).await,
             _ => continue,
         };
@@ -501,20 +503,36 @@ async fn tts_mimo(http: &reqwest::Client, text: &str, voice: &str) -> Result<Aud
 async fn tts_elevenlabs(http: &reqwest::Client, text: &str, voice: &str) -> Result<AudioClip> {
     let key = load_api_key_named("ELEVENLABS_API_KEY")
         .ok_or_else(|| Error::Invalid("ELEVENLABS_API_KEY is not set".into()))?;
-    // A configured ElevenLabs voice id is a long opaque token. The MiMo
-    // defaults (mimo_default, Mia, …) must not be sent as ElevenLabs ids.
-    let voice_id = if voice.len() >= 15 && !voice.starts_with("mimo_") {
-        voice
-    } else {
-        "21m00Tcm4TlvDq8ikWAM" // Rachel
+    // Map Aura business persona aliases or opaque ElevenLabs voice IDs.
+    let v = voice.trim();
+    let voice_id = match v.to_ascii_lowercase().as_str() {
+        "negotiator" => "CwhRBWXzGAHq8TQ4Fs17", // Roger
+        "invoice" | "ar" => "EXAVITQu4vr4xnSDxMaL", // Sarah
+        "sales" => "JBFqnCBsd6RMkjVDRZzb", // George
+        "receptionist" => "Xb7hH8MSUJpSbSDYk0k2", // Alice
+        _ if v.len() >= 15 && !v.starts_with("mimo_") => v,
+        _ => "irzJNDCo2SzXrIpo6Yd6", // Aura canonical female voice (Dusan choice)
     };
+    let model_id = std::env::var("ELEVENLABS_TTS_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "eleven_flash_v2_5".to_string());
     let body = json!({
         "text": text,
-        "model_id": "eleven_multilingual_v2"
+        "model_id": model_id,
+        "voice_settings": {
+            "stability": 0.45,
+            "similarity_boost": 0.78,
+            "style": 0.15,
+            "use_speaker_boost": true
+        }
     });
     let resp = http
-        .post(format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"))
+        .post(format!(
+            "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?optimize_streaming_latency=4&output_format=mp3_44100_128"
+        ))
         .header("xi-api-key", key)
+        .header("Accept", "audio/mpeg")
         .json(&body)
         .send()
         .await?;
@@ -530,7 +548,7 @@ async fn tts_openai(http: &reqwest::Client, text: &str, voice: &str) -> Result<A
     let key = load_api_key_named("OPENAI_API_KEY")
         .ok_or_else(|| Error::Invalid("OPENAI_API_KEY is not set".into()))?;
     let allowed = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"];
-    let voice = if allowed.contains(&voice) { voice } else { "alloy" };
+    let voice = if allowed.contains(&voice) { voice } else { "nova" };
     let body = json!({
         "model": "gpt-4o-mini-tts",
         "voice": voice,
@@ -609,7 +627,7 @@ mod tests {
             assert!(["Parakeet (local)", "Xiaomi MiMo ASR", "Groq Whisper", "OpenAI Whisper", "ElevenLabs"].contains(&name));
         }
         for name in tts_providers() {
-            assert!(["Xiaomi MiMo TTS", "ElevenLabs", "OpenAI TTS"].contains(&name));
+            assert!(["ElevenLabs Flash v2.5", "Xiaomi MiMo TTS", "OpenAI TTS"].contains(&name));
         }
     }
 

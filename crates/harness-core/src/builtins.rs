@@ -1,7 +1,7 @@
 //! Built-in tools every harness has, no plugins required.
 //!
 //! `shell` is the star: it runs through `/bin/sh` so pipes, globs and
-//! redirects work, and like every mutating tool it waits for user approval.
+//! redirects work. The active permission preset controls mutating calls.
 //! Read-only tools (`read_file`, `list_files`, `grep`, `glob`) run free.
 
 use crate::api::ToolDef;
@@ -27,6 +27,8 @@ pub enum BuiltinTool {
     Glob,
     UpdateSteps,
     SpawnSubagent,
+    GenerateImage,
+    EditImage,
 }
 
 impl BuiltinTool {
@@ -41,10 +43,12 @@ impl BuiltinTool {
             BuiltinTool::Glob => "glob",
             BuiltinTool::UpdateSteps => "update_steps",
             BuiltinTool::SpawnSubagent => "spawn_subagent",
+            BuiltinTool::GenerateImage => "generate_image",
+            BuiltinTool::EditImage => "edit_image",
         }
     }
 
-    /// Mutating tools pause for the user's verdict, like command tools.
+    /// Tools gated by Confirm Mutating and blocked by Read-Only.
     pub fn needs_approval(&self) -> bool {
         matches!(
             self,
@@ -52,7 +56,7 @@ impl BuiltinTool {
         )
     }
 
-    pub fn all() -> [BuiltinTool; 9] {
+    pub fn all() -> [BuiltinTool; 11] {
         [
             BuiltinTool::Shell,
             BuiltinTool::ReadFile,
@@ -63,6 +67,8 @@ impl BuiltinTool {
             BuiltinTool::Glob,
             BuiltinTool::UpdateSteps,
             BuiltinTool::SpawnSubagent,
+            BuiltinTool::GenerateImage,
+            BuiltinTool::EditImage,
         ]
     }
 
@@ -76,15 +82,17 @@ impl BuiltinTool {
 
     fn description(&self) -> &'static str {
         match self {
-            BuiltinTool::Shell => "Run a shell command via /bin/sh (pipes, redirects, globs). Requires approval.",
+            BuiltinTool::Shell => "Run a shell command via /bin/sh (pipes, redirects, globs).",
             BuiltinTool::ReadFile => "Read a text file, with optional 1-based line offset and limit.",
-            BuiltinTool::WriteFile => "Create or overwrite a file with exact content. Requires approval.",
-            BuiltinTool::EditFile => "Replace exact text inside a file. Requires approval.",
+            BuiltinTool::WriteFile => "Create or overwrite a file with exact content.",
+            BuiltinTool::EditFile => "Replace exact text inside a file.",
             BuiltinTool::ListFiles => "List files and directories (optionally recursive).",
             BuiltinTool::Grep => "Search file contents for a regex pattern.",
             BuiltinTool::Glob => "Find files whose path matches a glob pattern (*, ?, **).",
             BuiltinTool::UpdateSteps => "Publish or update your live execution checklist (2-8 ordered steps with status: pending, in_progress, done, skipped, or failed).",
             BuiltinTool::SpawnSubagent => "Delegate an independent research or verification subtask to a focused subagent (optionally specifying role or model_id) and return its concise findings.",
+            BuiltinTool::GenerateImage => "Generate a new image from a text prompt using local SDXS-512 (:8190), Gemini Image, or OpenAI and save the PNG to the Image Studio gallery.",
+            BuiltinTool::EditImage => "Edit or restyle an existing local image file with a prompt (img2img) and save the resulting PNG to the Image Studio gallery.",
         }
     }
 
@@ -180,6 +188,26 @@ impl BuiltinTool {
                 },
                 "required": ["task"],
             }),
+            BuiltinTool::GenerateImage => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": str_prop("Detailed visual description of the image to generate."),
+                    "negative_prompt": str_prop("Optional elements to avoid."),
+                    "size": str_prop("Dimensions as WIDTHxHEIGHT, e.g. 512x512 or 1024x1024."),
+                    "backend": str_prop("Backend: local (SDXS-512 :8190, default), gemini, openai, or custom URL."),
+                },
+                "required": ["prompt"],
+            }),
+            BuiltinTool::EditImage => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source_path": str_prop("Path to the source image file to edit."),
+                    "prompt": str_prop("Editing instruction describing what to change or restyle."),
+                    "strength": {"type": "number", "description": "Edit strength 0.1..0.95 (default 0.65)."},
+                    "backend": str_prop("Backend: local (SDXS-512 :8190, default) or gemini."),
+                },
+                "required": ["source_path", "prompt"],
+            }),
         }
     }
 
@@ -248,7 +276,414 @@ impl BuiltinTool {
             BuiltinTool::SpawnSubagent => Err(Error::Invalid(
                 "spawn_subagent must be executed through the agent loop".into(),
             )),
+            BuiltinTool::GenerateImage => {
+                let (w, h) = crate::images::parse_size(get("size").unwrap_or("512x512"));
+                let req = crate::images::ImageRequest {
+                    prompt: get("prompt").unwrap_or("").to_string(),
+                    negative_prompt: get("negative_prompt").unwrap_or("").to_string(),
+                    width: w,
+                    height: h,
+                    strength: 0.65,
+                    source_image: None,
+                    backend: crate::images::ImageBackend::from_name(get("backend").unwrap_or("local")),
+                };
+                let rec = crate::images::generate_or_edit(&reqwest::Client::new(), &req).await?;
+                Ok(format!(
+                    "Generated image saved to {} ({}x{}, {}, {} ms)",
+                    rec.path.display(),
+                    rec.width,
+                    rec.height,
+                    rec.backend,
+                    rec.duration_ms
+                ))
+            }
+            BuiltinTool::EditImage => {
+                let src_raw = get("source_path").unwrap_or("");
+                if src_raw.is_empty() {
+                    return Err(Error::Invalid("edit_image requires source_path".into()));
+                }
+                let src = resolve(cwd, src_raw);
+                let req = crate::images::ImageRequest {
+                    prompt: get("prompt").unwrap_or("").to_string(),
+                    negative_prompt: String::new(),
+                    width: 512,
+                    height: 512,
+                    strength: args.get("strength").and_then(Value::as_f64).unwrap_or(0.65) as f32,
+                    source_image: Some(src),
+                    backend: crate::images::ImageBackend::from_name(get("backend").unwrap_or("local")),
+                };
+                let rec = crate::images::generate_or_edit(&reqwest::Client::new(), &req).await?;
+                Ok(format!(
+                    "Edited image saved to {} ({}, {} ms)",
+                    rec.path.display(),
+                    rec.backend,
+                    rec.duration_ms
+                ))
+            }
         }
+    }
+
+    /// Execute a built-in tool on the specified `ExecutionTargetKind`.
+    /// `Local` runs directly with zero overhead; `LocalSandbox`, `RemoteSsh`,
+    /// and `RemoteAuraServe` route shell & file operations accordingly.
+    pub async fn run_on_target(
+        &self,
+        arguments: &str,
+        cwd: &Path,
+        target: &crate::targets::ExecutionTargetKind,
+    ) -> Result<String> {
+        use crate::targets::ExecutionTargetKind;
+        match target {
+            ExecutionTargetKind::Local => self.run(arguments, cwd).await,
+            ExecutionTargetKind::LocalSandbox {
+                backend,
+                network,
+                writable_cwd,
+            } => {
+                self.run_sandboxed(arguments, cwd, backend, *network, *writable_cwd)
+                    .await
+            }
+            ExecutionTargetKind::RemoteSsh {
+                host,
+                user,
+                port,
+                remote_cwd,
+                identity_file,
+            } => {
+                self.run_remote_ssh(arguments, host, user, *port, remote_cwd, identity_file)
+                    .await
+            }
+            ExecutionTargetKind::RemoteAuraServe {
+                url,
+                token_env,
+                token,
+            } => {
+                self.run_remote_aura_serve(arguments, cwd, url, token_env, token)
+                    .await
+            }
+        }
+    }
+
+    async fn run_sandboxed(
+        &self,
+        arguments: &str,
+        cwd: &Path,
+        backend: &crate::targets::SandboxBackend,
+        network: bool,
+        writable_cwd: bool,
+    ) -> Result<String> {
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let get = |key: &str| args.get(key).and_then(Value::as_str);
+        match self {
+            BuiltinTool::Shell => {
+                shell_sandboxed(get("command").unwrap_or(""), cwd, backend, network, writable_cwd)
+                    .await
+            }
+            BuiltinTool::ReadFile => {
+                let safe = crate::targets::resolve_sandboxed_path(cwd, get("path").unwrap_or("."))?;
+                read_file(
+                    Path::new(""),
+                    &safe.to_string_lossy(),
+                    args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    args.get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(usize::MAX as u64) as usize,
+                )
+                .await
+            }
+            BuiltinTool::WriteFile => {
+                if !writable_cwd {
+                    return Err(Error::Invalid(
+                        "sandbox workspace is read-only (enable writable workspace in Target Switcher)"
+                            .into(),
+                    ));
+                }
+                let path = get("path").unwrap_or("");
+                if path.is_empty() {
+                    return Err(Error::Invalid("write_file needs a path".into()));
+                }
+                let safe = crate::targets::resolve_sandboxed_path(cwd, path)?;
+                write_file(Path::new(""), &safe.to_string_lossy(), get("content").unwrap_or(""))
+                    .await
+            }
+            BuiltinTool::EditFile => {
+                if !writable_cwd {
+                    return Err(Error::Invalid(
+                        "sandbox workspace is read-only (enable writable workspace in Target Switcher)"
+                            .into(),
+                    ));
+                }
+                let path = get("path").unwrap_or("");
+                if path.is_empty() {
+                    return Err(Error::Invalid("edit_file needs a path".into()));
+                }
+                let safe = crate::targets::resolve_sandboxed_path(cwd, path)?;
+                edit_file(
+                    Path::new(""),
+                    &safe.to_string_lossy(),
+                    get("old_string").unwrap_or(""),
+                    get("new_string").unwrap_or(""),
+                    args.get("replace_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+                .await
+            }
+            BuiltinTool::ListFiles => {
+                let safe = crate::targets::resolve_sandboxed_path(cwd, get("path").unwrap_or("."))?;
+                list_files(
+                    Path::new(""),
+                    &safe.to_string_lossy(),
+                    args.get("recursive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+                .await
+            }
+            BuiltinTool::Grep => {
+                let safe = crate::targets::resolve_sandboxed_path(cwd, get("path").unwrap_or("."))?;
+                grep(
+                    Path::new(""),
+                    get("pattern").unwrap_or(""),
+                    &safe.to_string_lossy(),
+                    get("glob"),
+                )
+                .await
+            }
+            BuiltinTool::Glob => {
+                let safe = crate::targets::resolve_sandboxed_path(cwd, get("path").unwrap_or("."))?;
+                glob_files(
+                    Path::new(""),
+                    get("pattern").unwrap_or(""),
+                    &safe.to_string_lossy(),
+                )
+                .await
+            }
+            BuiltinTool::UpdateSteps
+            | BuiltinTool::SpawnSubagent
+            | BuiltinTool::GenerateImage
+            | BuiltinTool::EditImage => self.run(arguments, cwd).await,
+        }
+    }
+
+    async fn run_remote_ssh(
+        &self,
+        arguments: &str,
+        host: &str,
+        user: &str,
+        port: u16,
+        remote_cwd: &str,
+        identity_file: &str,
+    ) -> Result<String> {
+        use crate::targets::sh_single_quote;
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let get = |key: &str| args.get(key).and_then(Value::as_str);
+        match self {
+            BuiltinTool::Shell => {
+                let cmd = get("command").unwrap_or("");
+                ssh_exec(host, user, port, remote_cwd, identity_file, cmd, None).await
+            }
+            BuiltinTool::ReadFile => {
+                let path = get("path").unwrap_or(".");
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10_000);
+                let end = offset.saturating_add(limit).saturating_sub(1);
+                let q = sh_single_quote(path);
+                let cmd = format!(
+                    "if [ -d {q} ]; then echo {q}' is a directory' >&2; exit 2; fi; \
+                     sed -n '{offset},{end}p' {q} && printf '\\n[%s lines total]\\n' \"$(wc -l < {q})\""
+                );
+                ssh_exec(host, user, port, remote_cwd, identity_file, &cmd, None).await
+            }
+            BuiltinTool::WriteFile => {
+                let path = get("path").unwrap_or("");
+                if path.is_empty() {
+                    return Err(Error::Invalid("write_file needs a path".into()));
+                }
+                let content = get("content").unwrap_or("");
+                let q = sh_single_quote(path);
+                let cmd = format!(
+                    "mkdir -p \"$(dirname {q})\" && cat > {q} && printf 'wrote %s bytes to %s\\n' {} {q}",
+                    content.len()
+                );
+                ssh_exec(
+                    host,
+                    user,
+                    port,
+                    remote_cwd,
+                    identity_file,
+                    &cmd,
+                    Some(content.as_bytes()),
+                )
+                .await
+            }
+            BuiltinTool::EditFile => {
+                let path = get("path").unwrap_or("");
+                let old = get("old_string").unwrap_or("");
+                if path.is_empty() || old.is_empty() {
+                    return Err(Error::Invalid("edit_file needs path and old_string".into()));
+                }
+                let payload = serde_json::json!({
+                    "path": path,
+                    "old": old,
+                    "new": get("new_string").unwrap_or(""),
+                    "replace_all": args.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
+                })
+                .to_string();
+                let py = "python3 -c 'import json,sys; d=json.load(sys.stdin); p=d[\"path\"]; s=open(p,encoding=\"utf-8\").read(); c=s.count(d[\"old\"]); \
+                          assert c>0, \"old_string not found in \"+p; \
+                          out=s.replace(d[\"old\"],d[\"new\"]) if d[\"replace_all\"] else s.replace(d[\"old\"],d[\"new\"],1); \
+                          open(p,\"w\",encoding=\"utf-8\").write(out); print(f\"edited {p}: {c} occurrence(s) replaced\")'";
+                ssh_exec(
+                    host,
+                    user,
+                    port,
+                    remote_cwd,
+                    identity_file,
+                    py,
+                    Some(payload.as_bytes()),
+                )
+                .await
+            }
+            BuiltinTool::ListFiles => {
+                let path = get("path").unwrap_or(".");
+                let recursive = args
+                    .get("recursive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let q = sh_single_quote(path);
+                let cmd = if recursive {
+                    format!("find {q} -maxdepth 6 | sort | head -n {LIST_CAP}")
+                } else {
+                    format!("ls -la {q} | head -n {LIST_CAP}")
+                };
+                ssh_exec(host, user, port, remote_cwd, identity_file, &cmd, None).await
+            }
+            BuiltinTool::Grep => {
+                let pattern = get("pattern").unwrap_or("");
+                if pattern.is_empty() {
+                    return Err(Error::Invalid("grep needs a pattern".into()));
+                }
+                let path = get("path").unwrap_or(".");
+                let qp = sh_single_quote(pattern);
+                let qpath = sh_single_quote(path);
+                let glob_flag = get("glob")
+                    .map(|g| format!(" --include={}", sh_single_quote(g)))
+                    .unwrap_or_default();
+                let cmd = format!(
+                    "(command -v rg >/dev/null && rg -n --no-heading {qp} {qpath} || grep -rnE{glob_flag} {qp} {qpath}) | head -n {GREP_CAP}"
+                );
+                ssh_exec(host, user, port, remote_cwd, identity_file, &cmd, None).await
+            }
+            BuiltinTool::Glob => {
+                let pattern = get("pattern").unwrap_or("");
+                let path = get("path").unwrap_or(".");
+                let qpath = sh_single_quote(path);
+                let qpat = sh_single_quote(pattern);
+                let cmd = format!(
+                    "find {qpath} -path {qpat} -o -name {qpat} | sort | head -n {LIST_CAP}"
+                );
+                ssh_exec(host, user, port, remote_cwd, identity_file, &cmd, None).await
+            }
+            BuiltinTool::UpdateSteps
+            | BuiltinTool::SpawnSubagent
+            | BuiltinTool::GenerateImage
+            | BuiltinTool::EditImage => {
+                self.run(arguments, Path::new("")).await
+            }
+        }
+    }
+
+    async fn run_remote_aura_serve(
+        &self,
+        arguments: &str,
+        cwd: &Path,
+        url: &str,
+        token_env: &str,
+        token: &str,
+    ) -> Result<String> {
+        let base = url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(Error::Invalid(
+                "Remote aura-serve target has no URL configured".into(),
+            ));
+        }
+        if matches!(
+            self,
+            BuiltinTool::UpdateSteps
+                | BuiltinTool::SpawnSubagent
+                | BuiltinTool::GenerateImage
+                | BuiltinTool::EditImage
+        ) {
+            return self.run(arguments, cwd).await;
+        }
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let command = match self {
+            BuiltinTool::Shell => args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "aura-serve remote target supports `shell` exec directly; use `shell` for {} on {base}",
+                    self.name()
+                )));
+            }
+        };
+        let client = reqwest::Client::builder()
+            .timeout(SHELL_TIMEOUT)
+            .danger_accept_invalid_certs(true)
+            .build()
+            .map_err(|e| Error::Invalid(format!("http client: {e}")))?;
+        let bearer = crate::targets::resolve_aura_serve_token(token, token_env);
+        let endpoint = format!("{base}/api/exec");
+        let mut req = client.post(&endpoint).json(&serde_json::json!({
+            "command": command,
+            "cwd": cwd.to_string_lossy(),
+        }));
+        if let Some(tok) = bearer {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| Error::Invalid(format!("aura-serve {endpoint}: {e}")))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(Error::Invalid(format!(
+                "aura-serve {endpoint} returned HTTP {}: {}",
+                status.as_u16(),
+                body.trim()
+            )));
+        }
+        if let Ok(json) = serde_json::from_str::<Value>(&body) {
+            if let Some(out) = json.get("output").and_then(Value::as_str) {
+                return Ok(out.to_string());
+            }
+            if let Some(stdout) = json.get("stdout").and_then(Value::as_str) {
+                let stderr = json.get("stderr").and_then(Value::as_str).unwrap_or("");
+                let mut combined = stdout.to_string();
+                if !stderr.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str("[stderr]\n");
+                    combined.push_str(stderr);
+                }
+                return Ok(if combined.is_empty() {
+                    "[no output]".into()
+                } else {
+                    combined
+                });
+            }
+        }
+        Ok(if body.is_empty() {
+            "[no output]".into()
+        } else {
+            body
+        })
     }
 }
 
@@ -295,6 +730,120 @@ pub async fn shell(command: &str, cwd: &Path) -> Result<String> {
         out.push_str("[no output]");
     }
     Ok(out)
+}
+
+async fn shell_sandboxed(
+    command: &str,
+    cwd: &Path,
+    backend: &crate::targets::SandboxBackend,
+    network: bool,
+    writable_cwd: bool,
+) -> Result<String> {
+    use crate::targets::{build_bwrap_args, build_container_args, detect_sandbox_runtimes, SandboxBackend};
+
+    let rt = detect_sandbox_runtimes();
+    let (prog, argv) = match backend {
+        SandboxBackend::Bubblewrap => {
+            if !rt.bwrap {
+                return Err(Error::Invalid("bwrap is not installed on $PATH".into()));
+            }
+            ("bwrap", build_bwrap_args(command, cwd, network, writable_cwd))
+        }
+        SandboxBackend::Docker { image } => {
+            if !rt.docker {
+                return Err(Error::Invalid("docker is not installed on $PATH".into()));
+            }
+            ("docker", build_container_args(command, cwd, image, network, writable_cwd))
+        }
+        SandboxBackend::Podman { image } => {
+            if !rt.podman {
+                return Err(Error::Invalid("podman is not installed on $PATH".into()));
+            }
+            ("podman", build_container_args(command, cwd, image, network, writable_cwd))
+        }
+        SandboxBackend::Auto => {
+            if rt.bwrap {
+                ("bwrap", build_bwrap_args(command, cwd, network, writable_cwd))
+            } else if rt.docker {
+                ("docker", build_container_args(command, cwd, "alpine:3.20", network, writable_cwd))
+            } else if rt.podman {
+                ("podman", build_container_args(command, cwd, "alpine:3.20", network, writable_cwd))
+            } else {
+                return Err(Error::Invalid(
+                    "no local sandbox runtime found (install bwrap, docker, or podman)".into(),
+                ));
+            }
+        }
+    };
+
+    let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut cmd = child_command(prog, &arg_refs);
+    let output = tokio::time::timeout(SHELL_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| Error::Invalid("sandboxed shell command timed out".into()))?
+        .map_err(|e| Error::Invalid(format!("sandbox ({prog}): {e}")))?;
+    Ok(format_process_output(&output))
+}
+
+async fn ssh_exec(
+    host: &str,
+    user: &str,
+    port: u16,
+    remote_cwd: &str,
+    identity_file: &str,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let argv = crate::targets::build_ssh_args(host, user, port, remote_cwd, identity_file, remote_cmd)?;
+    let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut cmd = child_command("ssh", &arg_refs);
+    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Invalid(format!("ssh ({host}): {e}")))?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(bytes)
+                .await
+                .map_err(|e| Error::Invalid(format!("ssh stdin: {e}")))?;
+        }
+    }
+    let output = tokio::time::timeout(SHELL_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| Error::Invalid(format!("ssh ({host}) timed out")))?
+        .map_err(|e| Error::Invalid(format!("ssh ({host}): {e}")))?;
+    Ok(format_process_output(&output))
+}
+
+fn format_process_output(output: &std::process::Output) -> String {
+    let mut out = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[stderr]\n");
+        out.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        out.push_str(&format!(
+            "\n[exit code: {}]",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("[no output]");
+    }
+    out
 }
 
 async fn read_file(cwd: &Path, path: &str, offset: usize, limit: usize) -> Result<String> {
@@ -682,5 +1231,36 @@ mod tests {
                 _ => assert!(!tool.needs_approval()),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sandbox_target_blocks_escapes_and_respects_read_only_workspace() {
+        use crate::targets::{ExecutionTargetKind, SandboxBackend};
+        let dir = std::env::temp_dir().join(format!("aura-sandbox-builtin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.txt"), "hello sandbox").unwrap();
+
+        let ro_sandbox = ExecutionTargetKind::LocalSandbox {
+            backend: SandboxBackend::Auto,
+            network: false,
+            writable_cwd: false,
+        };
+        let inside = BuiltinTool::ReadFile
+            .run_on_target(r#"{"path":"ok.txt"}"#, &dir, &ro_sandbox)
+            .await
+            .unwrap();
+        assert!(inside.contains("hello sandbox"));
+
+        let escape = BuiltinTool::ReadFile
+            .run_on_target(r#"{"path":"../../etc/passwd"}"#, &dir, &ro_sandbox)
+            .await;
+        assert!(escape.is_err());
+
+        let ro_write = BuiltinTool::WriteFile
+            .run_on_target(r#"{"path":"new.txt","content":"nope"}"#, &dir, &ro_sandbox)
+            .await;
+        assert!(ro_write.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,6 +36,10 @@ pub struct PreviewState {
     pub device: Option<String>,
     /// Manual override: look for one kind of artifact instead of guessing.
     pub kind: Kind,
+    /// Live URL typed by the user (dev server); wins over detection.
+    pub url_override: Option<String>,
+    /// Edit buffer for the URL bar.
+    pub url_input: String,
     rx: Option<std_mpsc::Receiver<Shot>>,
     last_check: Instant,
 }
@@ -61,6 +65,8 @@ impl PreviewState {
             error: None,
             device: preview::adb_device(),
             kind: Kind::Auto,
+            url_override: None,
+            url_input: String::new(),
             rx: None,
             last_check: Instant::now(),
         }
@@ -122,6 +128,11 @@ impl PreviewState {
     /// Kick off a capture for the current target. Ignored while one runs.
     pub fn refresh(&mut self, ctx: &egui::Context) {
         if self.busy {
+            return;
+        }
+        if let Some(url) = self.url_override.clone() {
+            let size = self.capture_size(ctx);
+            self.spawn(ctx, Job::Web { url, w: size.0, h: size.1 });
             return;
         }
         let job = match &self.target {
@@ -230,6 +241,15 @@ impl PreviewState {
         if !self.auto || self.busy {
             return;
         }
+        // A live URL has no files to watch; it refreshes on demand.
+        if self.url_override.is_some() {
+            return;
+        }
+        // First sight of a web build: capture at once, don't wait for a change.
+        if matches!(self.target, Target::Web { .. }) && self.shot.is_none() && self.server.is_some() {
+            self.refresh(ctx);
+            return;
+        }
         if self.last_check.elapsed() < Duration::from_millis(600) {
             return;
         }
@@ -312,6 +332,37 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, ro
         if state.busy {
             ui.add(egui::Spinner::new().size(11.0).color(theme_accent()));
             ui.label(egui::RichText::new("rendering…").weak().small());
+        }
+    });
+    ui.add_space(4.0);
+
+    // ---- live URL override --------------------------------------------------
+    ui.horizontal(|ui| {
+        let go = ui.button("Go").clicked();
+        let clear_clicked = state.url_override.is_some() && ui.button("Clear").clicked();
+        let w = (ui.available_width() - 6.0).max(60.0);
+        let field = crate::ui::text_edit(
+            ui,
+            &mut state.url_input,
+            crate::ui::TextEditSpec::singleline()
+                .hint("http://localhost:5173 — preview a live dev server")
+                .width(w),
+        );
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if go || enter {
+            let u = state.url_input.trim().to_string();
+            if !u.is_empty() {
+                let u = if u.contains("://") { u } else { format!("http://{u}") };
+                state.url_override = Some(u);
+                state.shot = None;
+                state.refresh(ctx);
+            }
+        }
+        if clear_clicked {
+            state.url_override = None;
+            state.url_input.clear();
+            state.shot = None;
+            state.force_rescan(root);
         }
     });
     ui.add_space(4.0);
@@ -429,6 +480,17 @@ fn paint_shot(ui: &mut egui::Ui, state: &PreviewState) {
 fn empty_state(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut PreviewState, root: &Path) {
     // Clone the target out of `state`: the branches below need `state` mutably.
     match state.target.clone() {
+        Target::None if crate::preview::is_home_dir(root) => {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Workspace root is your home folder.")
+                    .strong()
+                    .color(theme_accent()),
+            );
+            ui.label(
+                "Open a project folder in Files (click 'Set root') or enter a URL above to preview.",
+            );
+        }
         Target::None => {
             ui.add_space(6.0);
             ui.label(

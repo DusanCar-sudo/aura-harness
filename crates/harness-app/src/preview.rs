@@ -85,8 +85,21 @@ impl Kind {
 
 /// Recognise what `root` contains. Bounded: it never walks more than a few
 /// thousand entries, so a huge tree cannot stall the UI thread.
+/// True when `path` is the user's home directory. Home is never a project:
+/// scanning it picked up a stray, years-old `index.html` and previewed that.
+pub fn is_home_dir(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    match (path.canonicalize(), home.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path == home,
+    }
+}
+
 pub fn detect(root: &Path) -> Target {
-    if !root.is_dir() {
+    if !root.is_dir() || is_home_dir(root) {
         return Target::None;
     }
     // A built APK is an unambiguous artifact; an index.html at the root may
@@ -105,7 +118,7 @@ pub fn detect(root: &Path) -> Target {
 
 /// Same, but only consider one kind — the manual override in the preview tab.
 pub fn detect_as(root: &Path, kind: Kind) -> Target {
-    if !root.is_dir() {
+    if !root.is_dir() || is_home_dir(root) {
         return Target::None;
     }
     match kind {

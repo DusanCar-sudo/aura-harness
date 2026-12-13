@@ -7,34 +7,18 @@ use crate::theme;
 use egui::{RichText, Ui};
 use harness_core::config::{Config, EffortChoice, Plugins, ThemeChoice};
 use harness_core::models;
+use harness_core::targets::PermissionPreset;
 
 /// An MCP server found on this machine that is not yet configured here.
 #[derive(Debug, Clone)]
 pub struct AvailableServer {
     pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
+    pub server: harness_core::config::McpServer,
 }
 
 impl AvailableServer {
-    /// One-line description for the picker row.
-    pub fn summary(&self) -> String {
-        self.launch_line()
-    }
-
-    /// The launch line handed back to the app when this server is added.
-    pub fn launch_line(&self) -> String {
-        std::iter::once(&self.command)
-            .chain(self.args.iter())
-            .map(|token| {
-                if token.contains(' ') {
-                    format!("\"{token}\"")
-                } else {
-                    token.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+    pub fn summary(&self) -> &str {
+        &self.server.command
     }
 }
 
@@ -42,9 +26,12 @@ impl AvailableServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     SaveKey(String),
+    LoginCodex(String),
     SaveConfig,
+    SetPermission(PermissionPreset),
     SavePlugins,
     Reconnect,
+    CheckMcp,
     /// Open the full provider → model factory.
     OpenModelFactory,
     /// Open Model Factory filtered to Free tiers & 4-account key pools (starting on Kilo Code).
@@ -91,11 +78,17 @@ impl SettingsTab {
     }
 }
 
+pub(crate) fn open_model_tab(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-tab"), SettingsTab::Model));
+}
+
 pub struct SettingsState<'a> {
     pub config: &'a mut Config,
     pub plugins: &'a mut Plugins,
     pub key_input: &'a mut String,
     pub key_present: bool,
+    pub codex_login_pending: bool,
+    pub codex_login_status: &'a str,
     /// One line per configured MCP server: "name — connected|disabled|failed".
     pub mcp_status: &'a [String],
     pub mcp_errors: &'a std::collections::BTreeMap<String, String>,
@@ -123,30 +116,17 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Workspace Settings")
-                                            .color(theme::text())
-                                            .strong()
-                                            .size(20.0),
-                                    );
-                                    crate::ui::pill_badge(
-                                        ui,
-                                        concat!("v", env!("CARGO_PKG_VERSION")),
-                                        theme::accent(),
-                                    );
-                                });
-                                let active_name = models::display_name(&state.config.model_id);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Active model: {active_name} ({}) · Providers, agent loop, MCP plugins, and builders.",
-                                        state.config.model_id,
-                                    ))
-                                    .color(theme::dim())
-                                    .size(12.0),
-                                );
-                            });
+                            ui.label(
+                                RichText::new("Workspace Settings")
+                                    .color(theme::text())
+                                    .strong()
+                                    .size(20.0),
+                            );
+                            crate::ui::pill_badge(
+                                ui,
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                theme::accent(),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -159,6 +139,18 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                                 },
                             );
                         });
+                        let active_name = models::display_name(&state.config.model_id);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Active model: {active_name} ({}) · Providers, agent loop, MCP plugins, and builders.",
+                                    state.config.model_id,
+                                ))
+                                .color(theme::dim())
+                                .size(12.0),
+                            )
+                            .wrap(),
+                        );
                         ui.add_space(6.0);
                         theme::stripes_height(ui, 160.0, 2.5);
                         ui.add_space(10.0);
@@ -176,8 +168,20 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                         }
 
                         let tab_id = egui::Id::new("settings-tab");
-                        let mut tab: SettingsTab =
-                            ui.memory(|m| m.data.get_temp(tab_id)).unwrap_or_default();
+                        let mut tab: SettingsTab = ui.memory(|m| m.data.get_temp(tab_id)).unwrap_or_else(|| {
+                            match std::env::var("AURA_HARNESS_SETTINGS_TAB")
+                                .unwrap_or_default()
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "appearance" | "theme" | "themes" => SettingsTab::Appearance,
+                                "agent" | "agents" => SettingsTab::Agent,
+                                "plugins" | "mcp" => SettingsTab::Plugins,
+                                "about" | "help" => SettingsTab::About,
+                                _ => SettingsTab::Model,
+                            }
+                        });
                         let tab_items = SettingsTab::ALL.map(|t| (t, t.label()));
                         crate::ui::segmented_tabs(ui, &mut tab, &tab_items);
                         ui.memory_mut(|m| m.data.insert_temp(tab_id, tab));
@@ -215,6 +219,31 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     }
                     if ui.button("+ Add custom OpenAI-compatible provider…").clicked() {
                         action = Some(SettingsAction::OpenAddProvider);
+                    }
+                });
+                ui.add_space(8.0);
+                crate::ui::section_card(ui, |ui| {
+                    ui.label(RichText::new("ChatGPT accounts").strong());
+                    let labels = harness_core::provider::codex::account_labels();
+                    if !labels.is_empty() {
+                        ui.label(format!("Signed in: {}", labels.join(", ")));
+                    } else if harness_core::provider::codex::has_login_account() {
+                        ui.label("Signed in through Codex CLI.");
+                    }
+                    let id = egui::Id::new("codex-account-label");
+                    let mut label = ui.ctx().data_mut(|data| data.get_temp::<String>(id).unwrap_or_default());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Account label");
+                        crate::ui::text_edit(ui, &mut label, crate::ui::TextEditSpec::singleline()
+                            .hint("e.g. personal").width(156.0));
+                        if ui.add_enabled(!state.codex_login_pending && !label.trim().is_empty(),
+                            egui::Button::new("Sign in with ChatGPT")).clicked() {
+                            action = Some(SettingsAction::LoginCodex(label.trim().to_owned()));
+                        }
+                    });
+                    ui.ctx().data_mut(|data| data.insert_temp(id, label));
+                    if !state.codex_login_status.is_empty() {
+                        ui.label(state.codex_login_status);
                     }
                 });
                 ui.add_space(6.0);
@@ -303,30 +332,47 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
             }
             if tab == SettingsTab::Appearance {
                 ui.horizontal(|ui| {
-                    ui.label("Theme");
-                    egui::ComboBox::from_id_salt("cfg-theme")
-                        .selected_text(state.config.theme.label())
-                        .show_ui(ui, |ui| {
-                            // Nine palettes; hover one for what it promises.
-                            for choice in ThemeChoice::all() {
-                                ui.selectable_value(&mut state.config.theme, choice, choice.label())
-                                    .on_hover_text(choice.hint());
-                            }
-                        });
-                    ui.small(if state.config.theme.is_dark() {
-                        "dark"
-                    } else {
-                        "light"
-                    })
-                    .on_hover_text("whether the palette is drawn for a dark or light surface");
-                    // A live swatch of the theme's own colours.
-                    let p = crate::theme::palette_for(state.config.theme);
-                    for color in [p.bg, p.panel, p.accent, p.stripes[1], p.text] {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, egui::Rounding::same(3.0), color);
+                    ui.label(
+                        RichText::new("Aura Circle Studio Worlds")
+                            .color(theme::text())
+                            .strong()
+                            .size(14.0),
+                    );
+                    crate::ui::pill_badge(ui, state.config.theme.label(), theme::accent());
+                    ui.label(
+                        RichText::new(state.config.theme.hint())
+                            .color(theme::dim())
+                            .size(11.5),
+                    );
+                });
+                ui.add_space(6.0);
+                if let Some(picked) =
+                    theme_swatch_grid(ui, &ThemeChoice::studio_themes(), state.config.theme)
+                {
+                    state.config.theme = picked;
+                    action = Some(SettingsAction::SaveConfig);
+                }
+                ui.add_space(8.0);
+                let legacy_open_default = !state.config.theme.is_studio();
+                egui::CollapsingHeader::new(
+                    RichText::new("Classic / Legacy Themes (9)")
+                        .color(theme::text_secondary())
+                        .strong()
+                        .size(12.2),
+                )
+                .default_open(legacy_open_default)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    if let Some(picked) =
+                        theme_swatch_grid(ui, &ThemeChoice::legacy_themes(), state.config.theme)
+                    {
+                        state.config.theme = picked;
+                        action = Some(SettingsAction::SaveConfig);
                     }
                 });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Background image");
                     crate::ui::text_edit(
@@ -502,13 +548,15 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                 ui.separator();
 
                 ui.label(RichText::new("Permissions & Instructions").color(theme::text()).strong());
-                ui.checkbox(
-                    &mut state.config.auto_approve,
-                    "Auto-approve tool calls (full access)",
-                );
-                ui.small(
-                    "On: shell, write_file, edit_file and command tools run without asking. Off: mutating tools ask before running.",
-                );
+                let permission = state.config.effective_permission();
+                ui.horizontal_wrapped(|ui| {
+                    for preset in PermissionPreset::ALL {
+                        if ui.selectable_label(permission == preset, preset.label()).clicked() {
+                            action = Some(SettingsAction::SetPermission(preset));
+                        }
+                    }
+                });
+                ui.small(permission.description());
                 ui.add_space(4.0);
                 ui.label("Custom system prompt");
                 crate::ui::text_edit(
@@ -535,7 +583,11 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                 .show(ui, |ui| {
                     for tool in harness_core::builtins::BuiltinTool::all() {
                         let def = tool.def();
-                        let policy = if tool.needs_approval() { "approval" } else { "auto" };
+                        let policy = match permission {
+                            PermissionPreset::ReadOnly if tool.needs_approval() => "blocked",
+                            PermissionPreset::ConfirmMutating if tool.needs_approval() => "approval",
+                            _ => "auto",
+                        };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(def.name.as_str()).monospace().strong().small());
                             ui.small(def.description);
@@ -620,21 +672,26 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
 
                 let mut remove: Option<String> = None;
                 for (name, server) in state.plugins.mcp.iter_mut() {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut server.enabled, "");
-                        ui.label(RichText::new(name).color(theme::text()).monospace().small());
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{} {}", server.command, server.args.join(" ")))
-                                    .color(theme::dim())
-                                    .small(),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
-                                remove = Some(name.clone());
-                            }
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, 22.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(name.clone());
+                        }
+                        let remain = ui.available_width().max(24.0);
+                        ui.allocate_ui_with_layout(egui::vec2(remain, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut server.enabled, "");
+                            ui.label(RichText::new(name).color(theme::text()).monospace().small());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} {}", server.command, server.args.join(" ")))
+                                        .color(theme::dim())
+                                        .small(),
+                                )
+                                .truncate(),
+                            );
                         });
                     });
                     if let Some(err) = state.mcp_errors.get(name) {
@@ -672,6 +729,9 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     {
                         action = Some(SettingsAction::Reconnect);
                     }
+                    if ui.button("Check enabled MCP servers").clicked() {
+                        action = Some(SettingsAction::CheckMcp);
+                    }
                 });
             }
             if tab == SettingsTab::About {
@@ -680,7 +740,7 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                 let about_card = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
                     egui::Frame::none()
                         .fill(theme::card())
-                        .stroke(egui::Stroke::new(1.0, theme::border_subtle()))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
                         .rounding(egui::Rounding::same(8.0))
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
@@ -711,7 +771,10 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
                     for (key, desc) in [
                         ("Enter / Shift+Enter", "Send prompt / Insert newline"),
                         ("Ctrl+B", "Toggle right Inspector (Files, Preview, Plugins, Agents)"),
-                        ("Ctrl+K", "Open Command Palette"),
+                        ("Ctrl+P", "Open Command Palette"),
+                        ("Ctrl+K", "Agent Kanban Board"),
+                        ("Ctrl+J", "Toggle PTY terminal drawer"),
+                        ("Ctrl+E", "Cycle Chat / Split / Code"),
                         ("Ctrl+,", "Open / close Workspace Settings"),
                         ("Right-click", "Cut / Copy / Paste / Select all in inputs; Copy message in chat"),
                         ("MCP Patchbay", "auto = standby until work demands it; always = boot at startup"),
@@ -768,6 +831,144 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState<'_>) -> Option<SettingsAction
         });
 
     action
+}
+
+fn theme_swatch_grid(
+    ui: &mut Ui,
+    themes: &[ThemeChoice],
+    active: ThemeChoice,
+) -> Option<ThemeChoice> {
+    let mut picked = None;
+    ui.columns(2, |cols| {
+        for (idx, &choice) in themes.iter().enumerate() {
+            let col = &mut cols[idx % 2];
+            let pal = crate::theme::palette_for(choice);
+            let selected = choice == active;
+            let w = col.available_width();
+            let h = 64.0;
+            let (rect, resp) = col.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{} — {}", choice.label(), choice.hint()));
+            if col.is_rect_visible(rect) {
+                let hovered = resp.hovered();
+                let fill = if selected {
+                    theme::card_elevated()
+                } else if hovered {
+                    theme::card_elevated()
+                } else {
+                    theme::card()
+                };
+                let stroke = if selected {
+                    egui::Stroke::new(1.5_f32, theme::accent())
+                } else if hovered {
+                    egui::Stroke::new(1.0_f32, theme::border_strong())
+                } else {
+                    egui::Stroke::new(1.0_f32, theme::border_subtle())
+                };
+                col.painter()
+                    .rect_filled(rect, egui::Rounding::same(8.0), fill);
+                col.painter()
+                    .rect_stroke(rect, egui::Rounding::same(8.0), stroke);
+
+                // Mini studio surface specimen (bg + rail + card + accent strip).
+                let preview = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
+                    egui::vec2(52.0, 44.0),
+                );
+                col.painter()
+                    .rect_filled(preview, egui::Rounding::same(5.0), pal.bg);
+                let rail_r = egui::Rect::from_min_size(preview.min, egui::vec2(13.0, preview.height()));
+                col.painter().rect_filled(
+                    rail_r,
+                    egui::Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 },
+                    pal.panel,
+                );
+                let card_r = egui::Rect::from_min_size(
+                    egui::pos2(preview.left() + 17.0, preview.top() + 8.0),
+                    egui::vec2(29.0, 16.0),
+                );
+                col.painter()
+                    .rect_filled(card_r, egui::Rounding::same(3.0), pal.card);
+                let acc_r = egui::Rect::from_min_size(
+                    egui::pos2(preview.left() + 17.0, preview.bottom() - 12.0),
+                    egui::vec2(18.0, 5.0),
+                );
+                col.painter()
+                    .rect_filled(acc_r, egui::Rounding::same(2.0), pal.accent);
+                col.painter().rect_stroke(
+                    preview,
+                    egui::Rounding::same(5.0),
+                    egui::Stroke::new(1.0_f32, theme::border_strong()),
+                );
+
+                // Label + tagline
+                let text_x = preview.right() + 11.0;
+                col.painter().text(
+                    egui::pos2(text_x, rect.top() + 18.0),
+                    egui::Align2::LEFT_CENTER,
+                    choice.label(),
+                    egui::FontId::proportional(12.8),
+                    if selected { theme::accent() } else { theme::text() },
+                );
+                col.painter().text(
+                    egui::pos2(text_x, rect.top() + 36.0),
+                    egui::Align2::LEFT_CENTER,
+                    choice.hint(),
+                    egui::FontId::proportional(11.0),
+                    if selected {
+                        theme::text_secondary()
+                    } else {
+                        theme::dim()
+                    },
+                );
+
+                // Right-top badge (ACTIVE or LIGHT)
+                if selected {
+                    let g = col.painter().layout_no_wrap(
+                        "ACTIVE".to_string(),
+                        egui::FontId::monospace(9.5),
+                        theme::accent(),
+                    );
+                    let br = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 10.0 - g.size().x - 10.0, rect.top() + 10.0),
+                        egui::vec2(g.size().x + 10.0, g.size().y + 4.0),
+                    );
+                    col.painter().rect_filled(
+                        br,
+                        egui::Rounding::same(4.0),
+                        theme::badge_fill(theme::accent()),
+                    );
+                    col.painter().galley(
+                        egui::pos2(br.center().x - g.size().x * 0.5, br.center().y - g.size().y * 0.5),
+                        g,
+                        theme::accent(),
+                    );
+                } else if !choice.is_dark() {
+                    col.painter().text(
+                        egui::pos2(rect.right() - 10.0, rect.top() + 16.0),
+                        egui::Align2::RIGHT_CENTER,
+                        "LIGHT",
+                        egui::FontId::monospace(9.5),
+                        theme::dim(),
+                    );
+                }
+
+                // Bottom-right 4 quadrant dots
+                let quads = [pal.quad_teal, pal.quad_gold, pal.quad_coral, pal.quad_violet];
+                for (q_i, q_col) in quads.iter().enumerate() {
+                    let cx = rect.right() - 12.0 - ((3 - q_i) as f32) * 9.5;
+                    let cy = rect.bottom() - 12.0;
+                    col.painter().circle_filled(egui::pos2(cx, cy), 3.0, *q_col);
+                }
+            }
+            if resp.clicked() {
+                picked = Some(choice);
+            }
+            col.add_space(6.0);
+        }
+    });
+    picked
 }
 
 fn effort_label(e: EffortChoice) -> &'static str {

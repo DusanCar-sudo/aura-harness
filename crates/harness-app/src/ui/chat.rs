@@ -68,6 +68,15 @@ impl LiveTurn {
     }
 }
 
+/// Quick-launch action triggered from the Aura Circle empty-state launchpad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAction {
+    OpenModelFactory,
+    OpenPalette,
+    OpenPlugins,
+    OpenPlan,
+}
+
 /// What the user asked the transcript to do.
 #[derive(Debug, Clone)]
 pub enum ChatAction {
@@ -75,6 +84,10 @@ pub enum ChatAction {
     Reject(String),
     /// Read an assistant answer aloud through the voice chain.
     Speak(String),
+    OpenAgentCrew,
+    OpenSkillsStudio,
+    OpenPlanStudio,
+    QuickAction(QuickAction),
 }
 
 pub struct ChatState<'a> {
@@ -87,15 +100,24 @@ pub struct ChatState<'a> {
     pub images: &'a mut ImageCache,
     /// Answers from slash commands — `/help`, `/sessions`, engine output.
     pub notes: &'a [crate::commands::CommandNote],
+    /// Canonical Aura Circle medallion texture for the empty-state hero.
+    pub logo: Option<&'a egui::TextureHandle>,
 }
 
 pub fn show(ui: &mut Ui, state: &mut ChatState<'_>) -> Option<ChatAction> {
     let mut action = None;
 
+    // Capture any active label selection on right-click press BEFORE egui clears it.
+    if ui.input(|i| i.pointer.secondary_pressed()) {
+        ui.ctx().input_mut(|i| i.events.push(egui::Event::Copy));
+    }
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .drag_to_scroll(false)
         .stick_to_bottom(true)
         .show(ui, |ui| {
+            crate::ui::drag_select_autoscroll(ui);
             let avail = ui.available_width();
             let col_w = avail.min(860.0);
             let side = ((avail - col_w) * 0.5).max(0.0);
@@ -108,8 +130,15 @@ pub fn show(ui: &mut Ui, state: &mut ChatState<'_>) -> Option<ChatAction> {
                     egui::vec2(col_w, 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
+                        let mut clip = ui.clip_rect();
+                        clip.min.x = clip.min.x.max(ui.max_rect().min.x);
+                        clip.max.x = clip.max.x.min(ui.max_rect().max.x);
+                        ui.set_clip_rect(clip);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         if state.messages.is_empty() && state.live.is_empty() {
-                            welcome(ui);
+                            if let Some(qa) = welcome(ui, state.logo) {
+                                action = Some(ChatAction::QuickAction(qa));
+                            }
                             render_notes(ui, state.notes);
                             return;
                         }
@@ -243,12 +272,14 @@ fn transcript_rows<'a>(messages: &'a [Message], cards: &'a [ToolCard]) -> Vec<Tr
     rows
 }
 
-fn welcome(ui: &mut Ui) {
-    let top_space = (ui.available_height() * 0.14).clamp(24.0, 96.0);
+fn welcome(ui: &mut Ui, logo: Option<&egui::TextureHandle>) -> Option<QuickAction> {
+    let mut picked = None;
+    let top_space = (ui.available_height() * 0.10).clamp(20.0, 84.0);
     ui.add_space(top_space);
     ui.vertical_centered(|ui| {
-        theme::stripes_height(ui, 72.0, 3.0);
-        ui.add_space(10.0);
+        let (med_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+        theme::paint_aura_medallion(ui, med_rect, logo, false);
+        ui.add_space(12.0);
         ui.label(
             RichText::new("Aura Harness")
                 .color(theme::text())
@@ -259,44 +290,148 @@ fn welcome(ui: &mut Ui) {
         ui.label(
             RichText::new("Autonomous multi-provider engineering workstation")
                 .color(theme::dim())
-                .size(13.5),
+                .size(13.2),
         );
+        ui.add_space(10.0);
+        theme::stripes_height(ui, 88.0, 2.5);
     });
     ui.add_space(24.0);
 
-    let cards = [
+    let quads = theme::quad_colors();
+    let cards: [(&str, &str, &str, egui::Color32, QuickAction); 4] = [
         (
-            "◆  Model Switchboard",
-            "Click the model pill below to live-fetch providers, Coding Plans, OpenRouter, or local LM Studio models.",
+            "Model Switchboard",
+            "32+ providers, 4-account key pools, Coding Plans & local LM Studio.",
+            "Models",
+            quads[1],
+            QuickAction::OpenModelFactory,
         ),
         (
-            "/  Slash Commands",
-            "Type / or press Ctrl+P in the composer to run workflows, inspect sessions, or invoke Aura engine tools.",
+            "Slash Commands",
+            "Run workflows, memory consolidation, or Aura engine commands.",
+            "Ctrl+P",
+            quads[0],
+            QuickAction::OpenPalette,
         ),
         (
-            "●  MCP Patchbay & Chrome",
-            "Connect stdio/WebSocket MCP servers, shared Mnemai memory, and live Chrome tabs in the Plugins panel.",
+            "MCP & Chrome",
+            "Toggle stdio/WebSocket MCP servers, Mnemai memory & live Chrome.",
+            "Plugins",
+            quads[3],
+            QuickAction::OpenPlugins,
         ),
         (
-            "≡  Live Preview & Crew",
-            "Press Ctrl+B to inspect workspace files, auto-render Web/APK builds, or dispatch parallel subagents.",
+            "Plan Studio",
+            "Draft visual node graphs, annotate specs, and dispatch briefings.",
+            "Ctrl+L",
+            quads[2],
+            QuickAction::OpenPlan,
         ),
     ];
 
-    ui.columns(2, |cols| {
-        for (idx, (title, desc)) in cards.iter().enumerate() {
-            let col = &mut cols[idx % 2];
-            crate::ui::section_card(col, |ui| {
-                ui.set_min_height(58.0);
-                ui.label(RichText::new(*title).color(theme::accent()).strong().size(12.5));
-                ui.add_space(3.0);
-                ui.label(RichText::new(*desc).color(theme::dim()).size(11.5));
-            });
+    let col_count = if ui.available_width() < 390.0 { 1 } else { 2 };
+    ui.columns(col_count, |cols| {
+        for (idx, (title, desc, badge, accent_dot, act)) in cards.iter().enumerate() {
+            let col = &mut cols[idx % col_count];
+            let card_w = col.available_width();
+            let card_h = 84.0;
+            let (rect, resp) =
+                col.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if col.is_rect_visible(rect) {
+                let hovered = resp.hovered();
+                let pressed = resp.is_pointer_button_down_on();
+                let draw_rect = if pressed { rect.shrink(1.0) } else { rect };
+                let fill = if pressed {
+                    theme::field()
+                } else if hovered {
+                    theme::card_elevated()
+                } else {
+                    theme::card()
+                };
+                let stroke = if hovered || pressed {
+                    accent_dot.gamma_multiply(0.75)
+                } else {
+                    theme::border_subtle()
+                };
+                col.painter()
+                    .rect_filled(draw_rect, egui::Rounding::same(9.0), fill);
+                col.painter().rect_stroke(
+                    draw_rect,
+                    egui::Rounding::same(9.0),
+                    egui::Stroke::new(1.0_f32, stroke),
+                );
+                // Top row: quadrant accent dot + clipped title + shortcut badge
+                let pad_x = 13.0;
+                let pad_y = 12.0;
+                let badge_galley = col.painter().layout_no_wrap(
+                    (*badge).to_string(),
+                    egui::FontId::monospace(10.0),
+                    *accent_dot,
+                );
+                let b_w = badge_galley.size().x + 12.0;
+                let b_h = badge_galley.size().y + 4.0;
+                let b_rect = egui::Rect::from_min_size(
+                    egui::pos2(draw_rect.right() - pad_x - b_w, draw_rect.top() + pad_y - 1.0),
+                    egui::vec2(b_w, b_h),
+                );
+                col.painter().rect_filled(
+                    b_rect,
+                    egui::Rounding::same(5.0),
+                    theme::badge_fill(*accent_dot),
+                );
+                col.painter().rect_stroke(
+                    b_rect,
+                    egui::Rounding::same(5.0),
+                    egui::Stroke::new(1.0_f32, theme::badge_stroke(*accent_dot)),
+                );
+                col.painter().galley(
+                    egui::pos2(
+                        b_rect.center().x - badge_galley.size().x * 0.5,
+                        b_rect.center().y - badge_galley.size().y * 0.5,
+                    ),
+                    badge_galley,
+                    *accent_dot,
+                );
+                col.painter().circle_filled(
+                    egui::pos2(draw_rect.left() + pad_x + 3.5, draw_rect.top() + pad_y + 7.5),
+                    3.5,
+                    *accent_dot,
+                );
+                let title_clip = egui::Rect::from_min_max(
+                    egui::pos2(draw_rect.left() + pad_x + 13.0, draw_rect.top() + 4.0),
+                    egui::pos2((b_rect.left() - 6.0).max(draw_rect.left() + pad_x + 24.0), draw_rect.top() + 30.0),
+                );
+                col.painter().with_clip_rect(title_clip).text(
+                    egui::pos2(draw_rect.left() + pad_x + 14.0, draw_rect.top() + pad_y + 7.5),
+                    egui::Align2::LEFT_CENTER,
+                    *title,
+                    egui::FontId::proportional(13.0),
+                    theme::text(),
+                );
+                // Description wrapped inside card bounds
+                let desc_galley = col.painter().layout(
+                    (*desc).to_string(),
+                    egui::FontId::proportional(11.6),
+                    theme::dim(),
+                    (draw_rect.width() - pad_x * 2.0).max(80.0),
+                );
+                col.painter().galley(
+                    egui::pos2(draw_rect.left() + pad_x, draw_rect.top() + pad_y + 24.0),
+                    desc_galley,
+                    theme::dim(),
+                );
+            }
+            if resp.clicked() {
+                picked = Some(*act);
+            }
             if idx < 2 {
-                col.add_space(8.0);
+                col.add_space(10.0);
             }
         }
     });
+
+    picked
 }
 
 fn render_message(
@@ -328,7 +463,7 @@ fn render_message(
                                     .on_hover_text("Copy prompt")
                                     .clicked()
                             {
-                                ui.ctx().copy_text(msg.content.clone());
+                                crate::ui::copy_text_reliable(ui.ctx(), &msg.content);
                             }
                         });
                     });
@@ -339,7 +474,9 @@ fn render_message(
                                 match thumbnail(ui.ctx(), images, img) {
                                     Some((tex, size)) => {
                                         let r = ui.add(
-                                            egui::Image::new((tex.id(), size)).rounding(6.0),
+                                            egui::Image::new((tex.id(), size))
+                                                .max_width(ui.available_width().max(1.0))
+                                                .rounding(6.0),
                                         );
                                         ui.painter().rect_stroke(
                                             r.rect,
@@ -360,7 +497,9 @@ fn render_message(
                     }
                     if !msg.content.is_empty() {
                         ui.add_space(2.0);
-                        ui.label(RichText::new(&msg.content).color(theme::text()).size(13.8));
+                        ui.add(egui::Label::new(
+                            RichText::new(&msg.content).color(theme::text()).size(13.8),
+                        ).wrap());
                     }
                 });
             // Subtle accent bar on the left edge of the user card.
@@ -397,7 +536,7 @@ fn render_message(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if crate::ui::ghost_button_alpha(ui, "Copy", action_alpha).clicked() {
-                                ui.ctx().copy_text(visible.to_string());
+                                crate::ui::copy_text_reliable(ui.ctx(), &visible);
                             }
                             if crate::ui::ghost_button_alpha(ui, "▸ Speak", action_alpha)
                                 .on_hover_text("Read this answer aloud")
@@ -453,6 +592,7 @@ fn render_message(
 struct ChatMenu {
     pos: egui::Pos2,
     content: String,
+    selection: Option<String>,
     speak: bool,
 }
 
@@ -460,9 +600,19 @@ fn menu_id() -> egui::Id {
     egui::Id::new("chat-context-menu")
 }
 
+fn captured_selection_id() -> egui::Id {
+    egui::Id::new("chat-captured-selection")
+}
+
 /// Remember that a message was right-clicked. The menu is painted by
 /// [`show_message_menu`] after the scroll area, so it cannot be clipped.
 fn note_right_click(ui: &Ui, rect: egui::Rect, msg: &Message) {
+    // Save any text egui copied on secondary_pressed before secondary_clicked fires.
+    let copied = ui.ctx().output(|o| o.copied_text.clone());
+    if !copied.is_empty() && ui.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down()) {
+        ui.data_mut(|d| d.insert_temp(captured_selection_id(), copied));
+    }
+
     let (pos, clicked) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.secondary_clicked()));
     if let (true, Some(pos)) = (clicked, pos) {
         if rect.contains(pos) {
@@ -472,6 +622,9 @@ fn note_right_click(ui: &Ui, rect: egui::Rect, msg: &Message) {
             } else {
                 msg.content.clone()
             };
+            let selection = ui
+                .data_mut(|d| d.remove_temp::<String>(captured_selection_id()))
+                .filter(|s| !s.trim().is_empty());
             let speak = msg.role == "assistant" && !visible.is_empty();
             ui.data_mut(|data| {
                 data.insert_temp(
@@ -479,6 +632,7 @@ fn note_right_click(ui: &Ui, rect: egui::Rect, msg: &Message) {
                     ChatMenu {
                         pos,
                         content,
+                        selection,
                         speak,
                     },
                 )
@@ -500,7 +654,17 @@ fn show_message_menu(ui: &mut Ui, action: &mut Option<ChatAction>) {
         .fixed_pos(menu.pos)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(150.0);
+                ui.set_min_width(185.0);
+                if let Some(ref sel) = menu.selection {
+                    if ui
+                        .button("Copy selection")
+                        .on_hover_text("Copy highlighted text")
+                        .clicked()
+                    {
+                        crate::ui::copy_text_reliable(ui.ctx(), sel);
+                        close = true;
+                    }
+                }
                 if ui.button("Copy message").clicked() {
                     crate::ui::copy_text_reliable(ui.ctx(), &menu.content);
                     close = true;
@@ -512,6 +676,31 @@ fn show_message_menu(ui: &mut Ui, action: &mut Option<ChatAction>) {
                         .clicked()
                 {
                     *action = Some(ChatAction::Speak(menu.content.clone()));
+                    close = true;
+                }
+                ui.separator();
+                if ui
+                    .button("Agent Crew")
+                    .on_hover_text("Open Agent Crew / Subagent Kanban Board")
+                    .clicked()
+                {
+                    *action = Some(ChatAction::OpenAgentCrew);
+                    close = true;
+                }
+                if ui
+                    .button("Reusable Skills Studio")
+                    .on_hover_text("Open Reusable Skills Studio")
+                    .clicked()
+                {
+                    *action = Some(ChatAction::OpenSkillsStudio);
+                    close = true;
+                }
+                if ui
+                    .button("Plan Studio")
+                    .on_hover_text("Open Plan Studio")
+                    .clicked()
+                {
+                    *action = Some(ChatAction::OpenPlanStudio);
                     close = true;
                 }
             });
@@ -985,7 +1174,7 @@ fn render_call(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if crate::ui::ghost_button(ui, "Copy output").clicked() {
-                    ui.ctx().copy_text(text.clone());
+                    crate::ui::copy_text_reliable(ui.ctx(), &text);
                 }
             });
         });
@@ -1000,6 +1189,7 @@ fn render_call(
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        crate::ui::drag_select_autoscroll(ui);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&text)
@@ -1368,6 +1558,41 @@ fn human_duration(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_user_text_wraps_inside_the_transcript() {
+        let ctx = egui::Context::default();
+        let prompt = format!("wrap-check {}", "https://example.com/abc".repeat(25));
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 600.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(ui, &mut ChatState {
+                    messages: &[Message::user(prompt.clone())],
+                    live: &LiveTurn::default(),
+                    steps: &[],
+                    cards: &[],
+                    busy: false,
+                    cache: &mut egui_commonmark::CommonMarkCache::default(),
+                    images: &mut ImageCache::new(),
+                    notes: &[],
+                    logo: None,
+                });
+            });
+        });
+
+        fn wrapped(shape: &egui::Shape, clip: egui::Rect) -> bool {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("wrap-check") => {
+                    text.galley.rows.len() > 1 && text.pos.x + text.galley.rect.max.x <= clip.max.x + 1.0
+                }
+                egui::Shape::Vec(parts) => parts.iter().any(|shape| wrapped(shape, clip)),
+                _ => false,
+            }
+        }
+        assert!(output.shapes.iter().any(|shape| wrapped(&shape.shape, shape.clip_rect)));
+    }
+
     use super::*;
     use harness_core::agent::Approval;
 
@@ -1556,6 +1781,7 @@ mod tests {
                     cache: &mut cache,
                     images: &mut images,
                     notes: &[],
+                    logo: None,
                 };
                 show(ui, &mut state);
             });
@@ -1571,6 +1797,7 @@ mod tests {
                     cache: &mut cache,
                     images: &mut images,
                     notes: &[],
+                    logo: None,
                 };
                 show(ui, &mut state);
             });

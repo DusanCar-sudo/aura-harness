@@ -164,18 +164,26 @@ pub fn show(ui: &mut Ui, state: &mut ComposerState<'_>) -> Option<ComposerAction
                     }
                 } else {
                     let can_send = is_sendable(state.draft, state.attachments.len());
-                    if crate::ui::primary_button(ui, "Send  ↵", can_send).clicked() {
+                    let send_lbl = if ui.available_width() < 260.0 {
+                        "Send"
+                    } else {
+                        "Send  ↵"
+                    };
+                    if crate::ui::primary_button(ui, send_lbl, can_send).clicked() {
                         action = Some(ComposerAction::Send);
                     }
                 }
 
-                let remain = ui.available_width();
+                let remain = ui.available_width().max(40.0);
+                let skinny = remain < 230.0;
                 ui.allocate_ui_with_layout(
                     egui::vec2(remain, 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if crate::ui::ghost_button(ui, "+ Attach")
+                        ui.set_clip_rect(ui.max_rect());
+                        ui.spacing_mut().item_spacing.x = if skinny { 3.0 } else { 5.0 };
+                        let attach_lbl = if skinny { "+" } else { "+ Attach" };
+                        if crate::ui::ghost_button(ui, attach_lbl)
                             .on_hover_text(
                                 "Attach text or image files (or drop them onto the window)",
                             )
@@ -186,7 +194,8 @@ pub fn show(ui: &mut Ui, state: &mut ComposerState<'_>) -> Option<ComposerAction
 
                         match state.voice {
                             VoiceStatus::Idle => {
-                                if crate::ui::ghost_button(ui, "🎤 Mic")
+                                let mic_lbl = if skinny { "🎤" } else { "🎤 Mic" };
+                                if crate::ui::ghost_button(ui, mic_lbl)
                                     .on_hover_text(
                                         "Record speech and transcribe into the composer",
                                     )
@@ -218,14 +227,25 @@ pub fn show(ui: &mut Ui, state: &mut ComposerState<'_>) -> Option<ComposerAction
                             .unwrap_or_else(|| model_label(*state.model));
                         let current_name = harness_core::models::display_name(current);
                         let prov = harness_core::models::provider_for_model(current);
-                        let max_chars = if remain < 460.0 { 16 } else { 28 };
+                        let compact_bar = remain < 500.0;
+                        let max_chars = if skinny {
+                            7
+                        } else if remain < 390.0 {
+                            11
+                        } else if compact_bar {
+                            15
+                        } else {
+                            26
+                        };
                         let short_model = if current_name.chars().count() > max_chars {
                             let cut: String = current_name.chars().take(max_chars).collect();
                             format!("{cut}…")
                         } else {
                             current_name
                         };
-                        let model_pill_label = if remain < 380.0 {
+                        let model_pill_label = if skinny {
+                            format!("◆ {short_model}")
+                        } else if compact_bar {
                             format!("◆ {short_model} ▾")
                         } else {
                             format!("◆ {short_model} · {prov} ▾")
@@ -240,35 +260,48 @@ pub fn show(ui: &mut Ui, state: &mut ComposerState<'_>) -> Option<ComposerAction
                             action = Some(ComposerAction::OpenModelFactory);
                         }
 
-                        egui::ComboBox::from_id_salt("effort-picker")
-                            .width(88.0)
-                            .selected_text(
-                                RichText::new(effort_label(*state.effort))
-                                    .color(theme::text_secondary())
-                                    .size(11.5),
-                            )
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    state.effort,
-                                    EffortChoice::None,
-                                    "thinking off",
-                                );
-                                ui.selectable_value(
-                                    state.effort,
-                                    EffortChoice::Low,
-                                    "effort: low",
-                                );
-                                ui.selectable_value(
-                                    state.effort,
-                                    EffortChoice::High,
-                                    "effort: high",
-                                );
-                                ui.selectable_value(
-                                    state.effort,
-                                    EffortChoice::Max,
-                                    "effort: max",
-                                );
-                            });
+                        if !skinny {
+                            let effort_w = if compact_bar { 64.0 } else { 86.0 };
+                            let effort_txt = if compact_bar {
+                                match *state.effort {
+                                    EffortChoice::None => "off",
+                                    EffortChoice::Low => "low",
+                                    EffortChoice::High => "high",
+                                    EffortChoice::Max => "max",
+                                }
+                            } else {
+                                effort_label(*state.effort)
+                            };
+                            egui::ComboBox::from_id_salt("effort-picker")
+                                .width(effort_w)
+                                .selected_text(
+                                    RichText::new(effort_txt)
+                                        .color(theme::text_secondary())
+                                        .size(11.5),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        state.effort,
+                                        EffortChoice::None,
+                                        "thinking off",
+                                    );
+                                    ui.selectable_value(
+                                        state.effort,
+                                        EffortChoice::Low,
+                                        "effort: low",
+                                    );
+                                    ui.selectable_value(
+                                        state.effort,
+                                        EffortChoice::High,
+                                        "effort: high",
+                                    );
+                                    ui.selectable_value(
+                                        state.effort,
+                                        EffortChoice::Max,
+                                        "effort: max",
+                                    );
+                                });
+                        }
                     },
                 );
             });

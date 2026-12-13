@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "harness-app"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -1338,11 +1338,12 @@ dependencies = [
  "toml",
  "uuid",
  "vt100",
+ "winit",
 ]
 
 [[package]]
 name = "harness-core"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

@@ -1,18 +1,28 @@
 //! Panels: conversation list, chat transcript, composer, settings.
 
+pub mod channels;
 pub mod chat;
+pub mod cron;
 pub mod editor;
 pub mod filetree;
+pub mod images;
 pub mod input;
 pub mod kanban;
 pub mod members;
+pub mod memory;
 pub mod model_factory;
 pub mod palette;
+pub mod planner;
 pub mod plugin_browser;
 pub mod preview;
+pub mod rail;
 pub mod settings;
 pub mod sidebar;
+pub mod skills;
+pub mod statusbar;
+pub mod targets;
 pub mod terminal;
+pub mod topbar;
 
 use harness_core::agent::Approval;
 
@@ -169,27 +179,36 @@ pub fn clickable_pill(
     );
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let fill = if active {
+        let press_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("pill-press"), resp.is_pointer_button_down_on(), 0.08);
+        let draw_rect = rect.shrink(1.4 * press_t).translate(egui::vec2(0.0, 0.9 * press_t));
+        let fill = if press_t > 0.1 {
+            theme::field()
+        } else if active {
             theme::accent_soft()
         } else if resp.hovered() {
             theme::bubble()
         } else {
             theme::badge_fill(color)
         };
-        let stroke = if active || resp.hovered() {
+        let stroke = if active || resp.hovered() || press_t > 0.1 {
             theme::badge_stroke(theme::accent())
         } else {
             theme::border_subtle()
         };
         ui.painter()
-            .rect_filled(rect, egui::Rounding::same(99.0), fill);
+            .rect_filled(draw_rect, egui::Rounding::same(99.0), fill);
         ui.painter().rect_stroke(
-            rect,
+            draw_rect,
             egui::Rounding::same(99.0),
             egui::Stroke::new(1.0_f32, stroke),
         );
         ui.painter().galley(
-            egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5),
+            egui::pos2(
+                draw_rect.center().x - galley.size().x * 0.5,
+                draw_rect.center().y - galley.size().y * 0.5,
+            ),
             galley,
             fg,
         );
@@ -218,16 +237,24 @@ pub fn ghost_button_alpha(ui: &mut egui::Ui, label: &str, alpha: f32) -> egui::R
         let hover_t = ui
             .ctx()
             .animate_bool(resp.id.with("ghost-hover"), resp.hovered());
-        if hover_t > 0.01 {
+        let press_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("ghost-press"), resp.is_pointer_button_down_on(), 0.08);
+        let draw_rect = rect.shrink(1.3 * press_t).translate(egui::vec2(0.0, 0.8 * press_t));
+        if hover_t > 0.01 || press_t > 0.01 {
             ui.painter().rect_filled(
-                rect,
+                draw_rect,
                 egui::Rounding::same(6.0),
-                theme::card().gamma_multiply(hover_t * alpha),
+                if press_t > 0.1 {
+                    theme::field()
+                } else {
+                    theme::card().gamma_multiply(hover_t * alpha)
+                },
             );
             ui.painter().rect_stroke(
-                rect,
+                draw_rect,
                 egui::Rounding::same(6.0),
-                egui::Stroke::new(1.0_f32, theme::border_subtle().gamma_multiply(hover_t * alpha)),
+                egui::Stroke::new(1.0_f32, theme::border_subtle().gamma_multiply(hover_t.max(press_t) * alpha)),
             );
         }
         let base_fg = if resp.hovered() {
@@ -239,8 +266,8 @@ pub fn ghost_button_alpha(ui: &mut egui::Ui, label: &str, alpha: f32) -> egui::R
         let painted = ui.painter().layout_no_wrap(label.to_string(), font, fg);
         ui.painter().galley(
             egui::pos2(
-                rect.center().x - painted.size().x * 0.5,
-                rect.center().y - painted.size().y * 0.5,
+                draw_rect.center().x - painted.size().x * 0.5,
+                draw_rect.center().y - painted.size().y * 0.5,
             ),
             painted,
             fg,
@@ -282,7 +309,8 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
         .inner_margin(egui::Margin::same(2.5))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
+            let pad = if ui.available_width() < 300.0 { 9.0 } else { 16.0 };
+            ui.horizontal_wrapped(|ui| {
                 for &(val, label) in items {
                     let active = *current == val;
                     let font = egui::FontId::proportional(12.0);
@@ -293,7 +321,7 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
                     };
                     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(galley.size().x + 16.0, 23.0),
+                        egui::vec2(galley.size().x + pad, 23.0),
                         egui::Sense::click(),
                     );
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -713,7 +741,7 @@ impl ToolCard {
 
     /// True while a command tool waits for the user's verdict.
     pub fn awaiting_approval(&self) -> bool {
-        self.needs_approval && self.decision.is_none()
+        self.needs_approval && self.decision.is_none() && self.output.is_none()
     }
 }
 
@@ -725,6 +753,7 @@ pub struct TextEditSpec<'a> {
     rows: usize,
     password: bool,
     frame: bool,
+    code: bool,
 }
 
 impl<'a> TextEditSpec<'a> {
@@ -736,6 +765,7 @@ impl<'a> TextEditSpec<'a> {
             rows: 3,
             password: false,
             frame: true,
+            code: false,
         }
     }
 
@@ -770,6 +800,11 @@ impl<'a> TextEditSpec<'a> {
         self.frame = frame;
         self
     }
+
+    pub fn code(mut self) -> Self {
+        self.code = true;
+        self
+    }
 }
 
 enum MenuAction {
@@ -789,7 +824,9 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
         egui::TextEdit::singleline(text)
     };
     if !spec.hint.is_empty() {
-        edit = edit.hint_text(spec.hint);
+        let d = crate::theme::dim();
+        let hint_col = egui::Color32::from_rgba_unmultiplied(d.r(), d.g(), d.b(), 102);
+        edit = edit.hint_text(egui::RichText::new(spec.hint).color(hint_col));
     }
     if let Some(width) = spec.width {
         edit = edit.desired_width(width);
@@ -800,7 +837,16 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
     if spec.password {
         edit = edit.password(true);
     }
+    if spec.code {
+        edit = edit.code_editor();
+    }
     edit = edit.frame(spec.frame);
+
+    let egui_had_paste = ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))
+    });
 
     let output = edit.show(ui);
     let response = output.response;
@@ -812,15 +858,22 @@ pub fn text_edit(ui: &mut egui::Ui, text: &mut String, spec: TextEditSpec<'_>) -
         response.request_focus();
     }
 
-    // egui 0.29 ignores Ctrl+A in TextEdit; do it here while we know both the
-    // state and the text.
-    if response.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
-        select_all(text, &mut state);
-        egui::TextEdit::store_state(ui.ctx(), id, state.clone());
-        ui.ctx().request_repaint();
-    }
-
     let mut action = None;
+
+    // Fast keyboard shortcuts (Ctrl+A / Ctrl+C / Ctrl+X / fast native Wayland Ctrl+V fallback).
+    if response.has_focus() {
+        ui.input(|i| {
+            if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                action = Some(MenuAction::SelectAll);
+            } else if i.modifiers.command && i.key_pressed(egui::Key::C) {
+                action = Some(MenuAction::Copy);
+            } else if i.modifiers.command && i.key_pressed(egui::Key::X) {
+                action = Some(MenuAction::Cut);
+            } else if !egui_had_paste && i.modifiers.command && i.key_pressed(egui::Key::V) {
+                action = Some(MenuAction::Paste);
+            }
+        });
+    }
     response.context_menu(|ui| {
         ui.set_min_width(172.0);
         let has_selection = selection_range(&state).is_some();
@@ -944,60 +997,170 @@ fn context_menu_button(label: &str, shortcut: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(156.0, 24.0))
 }
 
-/// Write text to the system clipboard reliably across Wayland, X11, and egui.
-pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
-    ctx.copy_text(text.to_string());
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        if clipboard.set_text(text.to_string()).is_ok() {
+static ARBOARD_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<arboard::Clipboard>>> =
+    std::sync::OnceLock::new();
+static LAST_MIRRORED_COPY: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
+
+fn with_cached_arboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
+    let lock = ARBOARD_CACHE.get_or_init(|| std::sync::Mutex::new(arboard::Clipboard::new().ok()));
+    let mut guard = lock.lock().ok()?;
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    guard.as_mut().map(f)
+}
+
+#[cfg(target_os = "linux")]
+fn write_clipboard_blocking(text: &str) {
+    use std::io::Write;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
             return;
         }
     }
-    #[cfg(target_os = "linux")]
+    if with_cached_arboard(|cb| cb.set_text(text.to_string()).is_ok()) == Some(true) {
+        return;
+    }
+    if let Ok(mut child) = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
     {
-        use std::io::Write;
-        for (cmd, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-        ] {
-            if let Ok(mut child) = std::process::Command::new(cmd)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                let _ = child.wait();
-                return;
-            }
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
         }
+        let _ = child.wait();
     }
 }
 
-/// Read the system clipboard. arboard is the cross-platform path; the Linux
-/// commands are a fallback for compositors where arboard cannot attach.
-fn clipboard_text() -> Option<String> {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        if let Ok(text) = clipboard.get_text() {
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
+#[cfg(not(target_os = "linux"))]
+fn write_clipboard_blocking(text: &str) {
+    let _ = with_cached_arboard(|cb| cb.set_text(text.to_string()));
+}
+
+/// Zero-lag clipboard write: updates egui immediately and dispatches the OS clipboard write
+/// on a background thread so Wayland/X11 IPC never stalls UI frames.
+pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
+    if text.is_empty() {
+        return;
     }
+    ctx.copy_text(text.to_string());
+    if let Ok(mut last) = LAST_MIRRORED_COPY
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *last = text.to_string();
+    }
+    let owned = text.to_string();
+    std::thread::spawn(move || {
+        write_clipboard_blocking(&owned);
+    });
+}
+
+/// Smoothly auto-scrolls the enclosing `ScrollArea` whenever the user is drag-selecting
+/// text (drag originated inside this viewport) and pulls the pointer near or past the top/bottom edge.
+pub fn drag_select_autoscroll(ui: &mut egui::Ui) {
+    if !ui.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let viewport = ui.clip_rect();
+    let Some(origin) = ui.input(|i| i.pointer.press_origin()) else {
+        return;
+    };
+    if !viewport.contains(origin) || origin.x >= viewport.right() - 18.0 {
+        return;
+    }
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    let edge = 38.0_f32;
+    let dy = if pos.y > viewport.bottom() - edge {
+        let over = (pos.y - (viewport.bottom() - edge)).clamp(0.0, 240.0);
+        -(6.0 + over * 0.34)
+    } else if pos.y < viewport.top() + edge {
+        let over = ((viewport.top() + edge) - pos.y).clamp(0.0, 240.0);
+        6.0 + over * 0.34
+    } else {
+        0.0
+    };
+    if dy != 0.0 {
+        ui.scroll_with_delta(egui::vec2(0.0, dy));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Mirror any egui label selection copy (`Ctrl+C`) to the native OS clipboard without stalling UI.
+pub fn mirror_egui_copied_text(ctx: &egui::Context) {
+    let copied = ctx.output(|o| o.copied_text.clone());
+    if copied.is_empty() {
+        return;
+    }
+    let should_sync = {
+        let mut guard = LAST_MIRRORED_COPY
+            .get_or_init(|| std::sync::Mutex::new(String::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard != copied {
+            *guard = copied.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if should_sync {
+        std::thread::spawn(move || {
+            write_clipboard_blocking(&copied);
+        });
+    }
+}
+
+/// Fast system clipboard read: prefers native `wl-paste` (~4ms) on Wayland to avoid
+/// XWayland selection transfer stalls, then falls back to cached persistent `arboard`.
+fn clipboard_text() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        for (cmd, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Ok(out) = std::process::Command::new("wl-paste")
+                .args(["--no-newline"])
+                .output()
+            {
                 if out.status.success() {
                     if let Ok(text) = String::from_utf8(out.stdout) {
                         if !text.is_empty() {
                             return Some(text);
                         }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = with_cached_arboard(|cb| cb.get_text().ok()).flatten() {
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-o"])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if !text.is_empty() {
+                        return Some(text);
                     }
                 }
             }
